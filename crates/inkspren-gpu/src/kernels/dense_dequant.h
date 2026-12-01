@@ -55,7 +55,14 @@ __device__ __forceinline__ void qk_header_scales(const void *block_hdr, uint lan
                                                  ScaleMin &lo, ScaleMin &hi) {
     uint4 hdr;
     ink_memcpy(&hdr, block_hdr, sizeof(hdr));
+#if defined(__CUDACC__)
+    // CUDA's __half2 is not trivially copyable, so __builtin_bit_cast rejects it.
+    __half2 hdr_d;
+    memcpy(&hdr_d, &hdr.x, sizeof(hdr_d));
+    const float2 dd = __half22float2(hdr_d);
+#else
     const float2 dd = __half22float2(__builtin_bit_cast(__half2, hdr.x));
+#endif
     const uint shift = (lane_g & 1u) * 16u;
     const uint y_lo = (hdr.y >> shift) & 0xFFu;
     const uint y_hi = (hdr.y >> (shift + 8u)) & 0xFFu;
