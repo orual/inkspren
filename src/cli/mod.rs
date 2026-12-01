@@ -8,7 +8,7 @@ pub(crate) mod fork_exact;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) mod metal;
 #[cfg(any(
-    all(target_os = "linux", feature = "rocm"),
+    all(target_os = "linux", any(feature = "rocm", feature = "cuda")),
     all(target_os = "macos", feature = "metal")
 ))]
 pub(crate) mod multistream;
