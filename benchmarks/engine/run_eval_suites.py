@@ -51,6 +51,11 @@ ARMS: dict[str, dict[str, Any]] = {
         "kv_mode": "kv4_sparse",
         "flags": ["--kv4", "sparse"],
     },
+    "kv8_ws3p": {
+        "label": "KV8 + WS3P (DFlash2 + loop-escape)",
+        "kv_mode": "kv8_auto_sparse",
+        "flags": ["--profile", "ws3p"],
+    },
     "kv8_ws3p_tc5": {
         "label": "KV8 + WS3P + L17-Coda 5.0 (DFlash2 + loop-escape)",
         "kv_mode": "kv8_auto_sparse",
