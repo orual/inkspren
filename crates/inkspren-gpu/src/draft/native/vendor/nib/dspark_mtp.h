@@ -37,8 +37,10 @@
 namespace inkling {
 
 struct DSparkDraft {
-    const int32_t * tokens = nullptr;  // device [GAMMA]: drafted tokens
-    const float   * conf   = nullptr;  // device [GAMMA]: max softmax probability per step
+    const int32_t * tokens     = nullptr;  // device [GAMMA]: drafted tokens
+    const float   * conf       = nullptr;  // device [GAMMA]: max softmax probability per step
+    const int32_t * cand_idx   = nullptr;  // device [GAMMA * 16]: Top-16 candidate IDs (DFlash2)
+    const float   * cand_probs = nullptr;  // device [GAMMA * 16]: Top-16 sampling probs (DFlash2, temp > 0)
 };
 
 class DSparkDrafter {

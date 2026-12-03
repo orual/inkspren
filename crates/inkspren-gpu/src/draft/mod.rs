@@ -522,13 +522,18 @@ impl Session<'_> {
                 .as_ref()
                 .map_or(0, |v| v.builds);
             let step_started = Instant::now();
-            let (rows_ptr, conf_ptr) = runtime
+            let sampled = !sampler.greedy();
+            let (draft_temp, draft_top_p, draft_seed) = if sampled {
+                (sampler.temp, sampler.top_p, sampler.next_seed())
+            } else {
+                (0.0, 1.0, 0)
+            };
+            let (rows_ptr, conf_ptr, has_dists) = runtime
                 .producer
                 .lock()
                 .unwrap()
-                .propose_device(root, pos)?;
+                .propose_device(root, pos, draft_temp, draft_top_p, draft_seed)?;
             let rows = NonNull::new(rows_ptr.cast_mut()).ok_or(crate::DraftError::NullProposal)?;
-            let sampled = !sampler.greedy();
             let checked = runtime.verify.check_width_with_conf(
                 self.engine,
                 pos,
@@ -562,12 +567,27 @@ impl Session<'_> {
             }
             let mut ids = [root; WIDTH];
             ids[1..valid].copy_from_slice(&receipt[..valid - 1]);
-            let attempted = walk(
-                self,
-                &ids[..valid],
-                |session, id, row| session.offer_token(id, remaining - row, on_token),
-                |session, row| checked.predict(session.engine, row, sampler),
-            );
+            let attempted = if sampled && has_dists && valid > 1 {
+                let dists = runtime.producer.lock().unwrap().read_dists(valid - 1)?;
+                walk_rejection(
+                    self,
+                    &ids[..valid],
+                    |session, id, row| session.offer_token(id, remaining - row, on_token),
+                    |session, row, draft_tok| match draft_tok {
+                        Some(tok) => {
+                            checked.verify_draft(session.engine, row, tok, &dists[row], sampler)
+                        }
+                        None => checked.predict(session.engine, row, sampler).map(Err),
+                    },
+                )
+            } else {
+                walk(
+                    self,
+                    &ids[..valid],
+                    |session, id, row| session.offer_token(id, remaining - row, on_token),
+                    |session, row| checked.predict(session.engine, row, sampler),
+                )
+            };
             let Walk { keep, next } = match attempted {
                 Ok(walk) => walk,
                 Err(error) => {
@@ -648,6 +668,26 @@ pub(crate) fn walk<S>(
         let next = predict(state, row)?;
         if ids.get(row + 1) != Some(&next) {
             return Ok(Walk { keep: row + 1, next: Some(next) });
+        }
+    }
+    unreachable!("a verifier window always contains a root")
+}
+
+/// Lossless stochastic speculative walk: verifies each drafted token against its
+/// target distribution via `verify_draft` (`min(1, p/q)` + residual bonus on reject),
+/// and samples a bonus token from the final verified row when all drafts are accepted.
+fn walk_rejection<S>(
+    state: &mut S,
+    ids: &[u32],
+    mut consume: impl FnMut(&mut S, u32, usize) -> bool,
+    mut check: impl FnMut(&mut S, usize, Option<u32>) -> Result<std::result::Result<(), u32>>,
+) -> Result<Walk> {
+    for (row, &id) in ids.iter().enumerate() {
+        if !consume(state, id, row) {
+            return Ok(Walk { keep: row, next: None });
+        }
+        if let Err(bonus) = check(state, row, ids.get(row + 1).copied())? {
+            return Ok(Walk { keep: row + 1, next: Some(bonus) });
         }
     }
     unreachable!("a verifier window always contains a root")

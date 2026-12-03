@@ -550,6 +550,7 @@ void DFlash2Drafter::allocate_context() {
     topk_pi_    = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)dflash2_topk16_part_elems() * 4, vram_bytes_, stream_));
     cand_val_   = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
     cand_idx_   = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
+    cand_probs_ = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
     tokens_     = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)GAMMA * 4, vram_bytes_, stream_));
     conf_       = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * 4, vram_bytes_, stream_));
     attn_ws_    = static_cast<float *>(df2_alloc(allocs_, (size_t)dflash2_attention_ws_floats() * 4, vram_bytes_, stream_));
@@ -812,7 +813,7 @@ void DFlash2Drafter::run_draft_body(const DFlash2DraftParams * dp, int anchor, i
                         sel_h_, SEL_RANK, stream_);
     launch_dflash2_selector_walk(sel_pred_cb_, sel_succ_cb_, sel_h_,
                                  cand_val_, cand_idx_, anchor,
-                                 tokens_, conf_, stream_, dp);
+                                 tokens_, conf_, cand_probs_, stream_, dp);
 }
 
 void DFlash2Drafter::capture_draft_graph() {
@@ -838,29 +839,36 @@ void DFlash2Drafter::capture_draft_graph() {
     }
 }
 
-DSparkDraft DFlash2Drafter::draft(int32_t anchor, int P) {
+DSparkDraft DFlash2Drafter::draft(int32_t anchor, int P, float temp, float top_p, uint64_t rng_seed) {
     if (anchor < 0 || anchor >= vocab_) {
         std::fprintf(stderr, "[dflash2] anchor %d out of range [0, %d)\n", anchor, vocab_);
         return {};
     }
     const bool dbg = std::getenv("INKLING_MTP_DEBUG_K") != nullptr;
+    DFlash2DraftParams p{};
+    p.anchor  = anchor;
+    p.pos     = P;
+    p.ncommit = BLOCK;
+    p.temp    = temp;
+    p.top_p   = top_p;
+    p.rng_lo  = (uint32_t)(rng_seed & 0xFFFFFFFFull);
+    p.rng_hi  = (uint32_t)(rng_seed >> 32);
     if (!dbg && draft_graph_exec_ != nullptr) {
-        DFlash2DraftParams p{};
-        p.anchor  = anchor;
-        p.pos     = P;
-        p.ncommit = BLOCK;
         launch_dflash2_set_params(d_dp_, p, stream_);
         hipError_t ge = hipGraphLaunch(draft_graph_exec_, stream_);
         if (ge != hipSuccess) {
             throw std::runtime_error(std::string("DFlash2 draft graph launch failed: ") + hipGetErrorString(ge));
         }
         DSparkDraft d;
-        d.tokens = tokens_;
-        d.conf   = conf_;
+        d.tokens     = tokens_;
+        d.conf       = conf_;
+        d.cand_idx   = (temp > 0.0f) ? cand_idx_ : nullptr;
+        d.cand_probs = (temp > 0.0f) ? cand_probs_ : nullptr;
         return d;
     }
 
-    run_draft_body(nullptr, anchor, P);
+    launch_dflash2_set_params(d_dp_, p, stream_);
+    run_draft_body(d_dp_, anchor, P);
     static bool dbg_once = dbg;
     if (dbg_once) {
         dbg_once = false;
@@ -881,8 +889,10 @@ DSparkDraft DFlash2Drafter::draft(int32_t anchor, int P) {
         std::fflush(stdout);
     }
     DSparkDraft d;
-    d.tokens = tokens_;
-    d.conf   = conf_;
+    d.tokens     = tokens_;
+    d.conf       = conf_;
+    d.cand_idx   = (temp > 0.0f) ? cand_idx_ : nullptr;
+    d.cand_probs = (temp > 0.0f) ? cand_probs_ : nullptr;
     return d;
 }
 

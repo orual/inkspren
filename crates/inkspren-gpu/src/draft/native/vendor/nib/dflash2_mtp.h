@@ -69,7 +69,7 @@ public:
     size_t context_bytes() const { return context_bytes_; }
     void commit(const uint16_t * d_feats, int n, int start);
     void note_tokens(const int32_t * ids, int n) { (void)ids; (void)n; }
-    DSparkDraft draft(int32_t anchor, int P);
+    DSparkDraft draft(int32_t anchor, int P, float temp = 0.0f, float top_p = 1.0f, uint64_t rng_seed = 0);
 
     int length() const { return length_; }
     int ctx() const { return WINDOW; }
@@ -97,6 +97,7 @@ public:
     double debug_shortlist_check() { return 0.0; }
     const int32_t * debug_cand_idx() const { return cand_idx_; }
     const float   * debug_cand_val() const { return cand_val_; }
+    const float   * debug_cand_probs() const { return cand_probs_; }
     void debug_base_copy(float * host_out) const;
 
 private:
@@ -162,6 +163,7 @@ private:
     int32_t  * topk_pi_    = nullptr; // [7 * 128 * 16]
     float    * cand_val_   = nullptr; // [7, 16]
     int32_t  * cand_idx_   = nullptr; // [7, 16]
+    float    * cand_probs_ = nullptr; // [7, 16]
     int32_t  * tokens_     = nullptr; // [7]
     float    * conf_       = nullptr; // [7]
     float    * attn_ws_    = nullptr; // split-K attention partials

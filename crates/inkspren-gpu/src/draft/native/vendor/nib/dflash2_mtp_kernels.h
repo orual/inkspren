@@ -12,10 +12,14 @@ namespace inkling {
 
 // Per-call dynamic parameters for static HIP graph replay of DFlash 2 draft() / commit().
 struct DFlash2DraftParams {
-    int32_t anchor;   // draft(): anchor token id
-    int32_t pos;      // draft(): P (anchor position); commit(): start position
-    int32_t ncommit;  // commit(): rows 1..8
-    int32_t _pad;
+    int32_t  anchor;   // draft(): anchor token id
+    int32_t  pos;      // draft(): P (anchor position); commit(): start position
+    int32_t  ncommit;  // commit(): rows 1..8
+    float    temp;     // 0.0f = greedy argmax; > 0.0f = stochastic draft sampling
+    float    top_p;    // nucleus top_p in (0, 1]; <= 0 or >= 1 = full Top-16
+    uint32_t rng_lo;   // per-step 64-bit RNG seed (low 32 bits)
+    uint32_t rng_hi;   // per-step 64-bit RNG seed (high 32 bits)
+    uint32_t _pad;
 };
 
 // Stream-ordered by-value upload of DFlash2DraftParams.
@@ -133,6 +137,7 @@ void launch_dflash2_selector_walk(const SoaQ8Matrix & pred_cb,
                                   int anchor,
                                   int32_t * tokens_out,
                                   float * conf_out,
+                                  float * cand_probs_out,
                                   hipStream_t stream,
                                   const DFlash2DraftParams * dp = nullptr);
 

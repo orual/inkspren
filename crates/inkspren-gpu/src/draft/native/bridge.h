@@ -36,9 +36,15 @@ int ink_draft_seek_empty(InkDraft *, int32_t pos, char *error, size_t error_len)
 int ink_draft_supports_seek_empty(const InkDraft *);
 int ink_draft_commit(InkDraft *, const uint16_t *features, const int32_t *ids,
                      int32_t pos, int32_t n, char *error, size_t error_len);
-/* Borrowed device [7] tokens + optional [7] conf; consume on stream before another draft, reset, or close. */
-int ink_draft_propose(InkDraft *, int32_t root, int32_t pos, const int32_t **tokens,
-                      const float **conf, char *error, size_t error_len);
+/* Borrowed device [7] tokens + optional [7] conf + optional [7*16] cand_idx/cand_probs;
+ * consume on stream before another draft, reset, or close. */
+int ink_draft_propose(InkDraft *, int32_t root, int32_t pos, float temp, float top_p,
+                      uint64_t rng_seed, const int32_t **tokens, const float **conf,
+                      const int32_t **cand_idx, const float **cand_probs,
+                      char *error, size_t error_len);
+/* Copy `steps * 16` (1..=7) DFlash2 candidate IDs and sampling probs to host (0 = ok, 1 = unsupported). */
+int ink_draft_read_dists(InkDraft *, int32_t steps, int32_t *idx_out, float *probs_out,
+                         char *error, size_t error_len);
 void ink_draft_bytes(const InkDraft *, size_t bytes[2]);
 /* RAM-only drafter image, compatible only with its creating producer. */
 size_t ink_draft_checkpoint_bytes(const InkDraft *, int32_t pos);

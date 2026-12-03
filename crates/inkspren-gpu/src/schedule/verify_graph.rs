@@ -807,6 +807,35 @@ impl Checked {
             }
         }
     }
+
+    pub(crate) fn verify_draft(
+        &self,
+        e: &mut Engine,
+        row: usize,
+        draft_tok: u32,
+        draft_dist: &[(u32, f32)],
+        sampler: &mut Sampler,
+    ) -> Result<std::result::Result<(), u32>> {
+        assert!(row < self.safe_rows);
+        match self.head {
+            VerifyHead::Greedy | VerifyHead::GreedyBatch(_) => {
+                let target = self.receipt[8 + row];
+                Ok(if target == draft_tok { Ok(()) } else { Err(target) })
+            }
+            VerifyHead::SampledBatch(logits) => {
+                e.verify_draft_at(sampler, logits.at(row), draft_tok, draft_dist)
+            }
+            VerifyHead::Sampled => {
+                let ar = e.arena;
+                let row = self.width - 1 - row;
+                let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+                step.weight = super::OUTPUT_SET;
+                step.device.bind(step.model, step.weight)?;
+                step.project_mixed_head(ar.rows(row..row + 1).start as u32 + ar.fout)?;
+                e.verify_draft_at(sampler, ar.logits, draft_tok, draft_dist)
+            }
+        }
+    }
 }
 
 impl Verify {

@@ -47,8 +47,21 @@ unsafe extern "C" {
         draft: *mut c_void,
         anchor: i32,
         pos: i32,
+        temp: f32,
+        top_p: f32,
+        rng_seed: u64,
         tokens: &mut *const i32,
         conf: &mut *const f32,
+        cand_idx: &mut *const i32,
+        cand_probs: &mut *const f32,
+        error: *mut c_char,
+        len: usize,
+    ) -> i32;
+    fn ink_draft_read_dists(
+        draft: *mut c_void,
+        steps: i32,
+        idx_out: *mut i32,
+        probs_out: *mut f32,
         error: *mut c_char,
         len: usize,
     ) -> i32;
@@ -243,25 +256,35 @@ impl Drafter {
         Ok(())
     }
 
-    /// Enqueues a full seven-ID proposal (and optional device confidence vector);
+    /// Enqueues a full seven-ID proposal (and optional device confidence / sampling dists);
     /// these addresses are valid on the same stream until reuse.
     pub(crate) fn propose_device(
         &mut self,
         root: u32,
         pos: usize,
-    ) -> Result<(*const i32, Option<NonNull<f32>>)> {
+        temp: f32,
+        top_p: f32,
+        rng_seed: u64,
+    ) -> Result<(*const i32, Option<NonNull<f32>>, bool)> {
         self.invalidate_checkpoint();
         driver::bind_stream_device(&self.stream)?;
         let mut error = [0; 512];
         let mut tokens = ptr::null();
         let mut conf = ptr::null();
+        let mut cand_idx = ptr::null();
+        let mut cand_probs = ptr::null();
         let status = unsafe {
             ink_draft_propose(
                 self.handle.as_ptr(),
                 root.try_into()?,
                 pos.try_into()?,
+                temp,
+                top_p,
+                rng_seed,
                 &mut tokens,
                 &mut conf,
+                &mut cand_idx,
+                &mut cand_probs,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -269,7 +292,35 @@ impl Drafter {
         if status != 0 {
             return Err(native_error("propose", &error));
         }
-        Ok((tokens, NonNull::new(conf.cast_mut())))
+        let has_dists = !cand_idx.is_null() && !cand_probs.is_null();
+        Ok((tokens, NonNull::new(conf.cast_mut()), has_dists))
+    }
+
+    /// Reads `steps` (`1..=7`) Top-16 draft distributions `[(id, prob); 16]` to host.
+    pub(crate) fn read_dists(&mut self, steps: usize) -> Result<Vec<[(u32, f32); 16]>> {
+        if steps == 0 {
+            return Ok(Vec::new());
+        }
+        driver::bind_stream_device(&self.stream)?;
+        let mut error = [0; 512];
+        let mut idx = vec![0i32; steps * 16];
+        let mut probs = vec![0.0f32; steps * 16];
+        let status = unsafe {
+            ink_draft_read_dists(
+                self.handle.as_ptr(),
+                steps.try_into()?,
+                idx.as_mut_ptr(),
+                probs.as_mut_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(native_error("read_dists", &error));
+        }
+        Ok((0..steps)
+            .map(|s| std::array::from_fn(|c| (idx[s * 16 + c] as u32, probs[s * 16 + c])))
+            .collect())
     }
 }
 

@@ -1174,6 +1174,14 @@ void launch_dflash2_topk16(const float * logits, int V,
 // Single-CTA greedy bilinear Candidate Path Selector
 // (rank=256, top_k=16, softcap=30*tanh(x/30) applied after correction)
 // ---------------------------------------------------------------------------
+static __device__ __forceinline__ float df2_splitmix_f32(uint64_t seed, uint64_t step) {
+    uint64_t z = seed + (step + 1ull) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (float)(z >> 40) * (1.0f / 16777216.0f);
+}
+
 static __global__ __launch_bounds__(256) void df2_selector_walk_kernel(
         const int8_t  * __restrict__ pred_q, const __half * __restrict__ pred_d,
         const int8_t  * __restrict__ succ_q, const __half * __restrict__ succ_d,
@@ -1183,6 +1191,7 @@ static __global__ __launch_bounds__(256) void df2_selector_walk_kernel(
         int anchor,
         int32_t * __restrict__ tokens_out,
         float   * __restrict__ conf_out,
+        float   * __restrict__ cand_probs_out,
         const DFlash2DraftParams * __restrict__ dp) {
     __shared__ float   s_q[DF2_SEL_RANK];
     __shared__ float   s_scores[DF2_SEL_TOPK];
@@ -1198,6 +1207,11 @@ static __global__ __launch_bounds__(256) void df2_selector_walk_kernel(
     __syncthreads();
 
     constexpr int NB = DF2_SEL_RANK / 32; // 8
+    const float temp  = (dp != nullptr) ? dp->temp : 0.0f;
+    const float top_p = (dp != nullptr) ? dp->top_p : 1.0f;
+    const uint64_t rng_seed = (dp != nullptr)
+        ? ((uint64_t)dp->rng_hi << 32 | (uint64_t)dp->rng_lo)
+        : 0ull;
 
     for (int e = 0; e < DF2_GAMMA; ++e) {
         const int32_t prev_tok = s_prev;
@@ -1242,9 +1256,65 @@ static __global__ __launch_bounds__(256) void df2_selector_walk_kernel(
             for (int c = 0; c < DF2_SEL_TOPK; ++c) {
                 sum_exp += expf(s_scores[c] - best_s);
             }
-            const int32_t picked = cand_idx[(size_t)e * DF2_SEL_TOPK + best_c];
+            conf_out[e] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+
+            int picked_c = best_c;
+            if (temp > 0.0f && cand_probs_out != nullptr) {
+                const float inv_t = 1.0f / temp;
+                float probs[DF2_SEL_TOPK];
+                int   ord[DF2_SEL_TOPK];
+                float sp = 0.0f;
+                for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                    const float w = expf((s_scores[c] - best_s) * inv_t);
+                    probs[c] = w;
+                    ord[c]   = c;
+                    sp += w;
+                }
+                if (sp > 0.0f) {
+                    const float inv_sp = 1.0f / sp;
+                    for (int c = 0; c < DF2_SEL_TOPK; ++c) probs[c] *= inv_sp;
+                }
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int i = 1; i < DF2_SEL_TOPK; ++i) {
+                        const int key = ord[i];
+                        const float kv = probs[key];
+                        int j = i - 1;
+                        while (j >= 0 && probs[ord[j]] < kv) {
+                            ord[j + 1] = ord[j];
+                            --j;
+                        }
+                        ord[j + 1] = key;
+                    }
+                    float cum = 0.0f;
+                    int keep_n = DF2_SEL_TOPK;
+                    for (int i = 0; i < DF2_SEL_TOPK; ++i) {
+                        cum += probs[ord[i]];
+                        if (cum >= top_p) {
+                            keep_n = i + 1;
+                            break;
+                        }
+                    }
+                    for (int i = keep_n; i < DF2_SEL_TOPK; ++i) probs[ord[i]] = 0.0f;
+                    if (cum > 0.0f) {
+                        const float inv_c = 1.0f / cum;
+                        for (int i = 0; i < keep_n; ++i) probs[ord[i]] *= inv_c;
+                    }
+                }
+                for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                    cand_probs_out[(size_t)e * DF2_SEL_TOPK + c] = probs[c];
+                }
+                float r = df2_splitmix_f32(rng_seed, (uint64_t)e);
+                picked_c = DF2_SEL_TOPK - 1;
+                for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                    r -= probs[c];
+                    if (r <= 0.0f) {
+                        picked_c = c;
+                        break;
+                    }
+                }
+            }
+            const int32_t picked = cand_idx[(size_t)e * DF2_SEL_TOPK + picked_c];
             tokens_out[e] = picked;
-            conf_out[e]   = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
             s_prev        = picked;
         }
         __syncthreads();
@@ -1259,11 +1329,12 @@ void launch_dflash2_selector_walk(const SoaQ8Matrix & pred_cb,
                                   int anchor,
                                   int32_t * tokens_out,
                                   float * conf_out,
+                                  float * cand_probs_out,
                                   hipStream_t stream,
                                   const DFlash2DraftParams * dp) {
     df2_selector_walk_kernel<<<1, 256, 0, stream>>>(
         pred_cb.qs, pred_cb.d, succ_cb.qs, succ_cb.d,
-        sel_h, cand_val, cand_idx, anchor, tokens_out, conf_out, dp);
+        sel_h, cand_val, cand_idx, anchor, tokens_out, conf_out, cand_probs_out, dp);
 }
 
 } // namespace inkling

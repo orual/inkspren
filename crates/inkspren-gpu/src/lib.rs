@@ -851,6 +851,34 @@ impl Engine {
         Ok(sampler.sample(logits))
     }
 
+    fn verify_draft_at(
+        &mut self,
+        sampler: &mut Sampler,
+        offset: u32,
+        draft_tok: u32,
+        draft_dist: &[(u32, f32)],
+    ) -> Result<std::result::Result<(), u32>> {
+        if sampler.temp > 0.0 {
+            let input = device::SelectionInput::SampleCands {
+                offset,
+                count: self.model.n_vocab,
+                softcap: sampler.softcap,
+                temp: sampler.temp,
+            };
+            let device::Selected::SampleCands(cands) = self.device.select(input)? else {
+                unreachable!()
+            };
+            if let Some(outcome) = sampler.verify_draft_candidates(cands, draft_tok, draft_dist) {
+                return Ok(outcome);
+            }
+        }
+        let input = device::SelectionInput::Logits { offset, count: self.model.n_vocab };
+        let device::Selected::Logits(logits) = self.device.select(input)? else {
+            unreachable!()
+        };
+        Ok(sampler.verify_draft_logits(logits, draft_tok, draft_dist))
+    }
+
     fn sample_excluding(&mut self, sampler: &mut Sampler, banned: u32) -> Result<u32> {
         let input = device::SelectionInput::Logits {
             offset: self.arena.logits,

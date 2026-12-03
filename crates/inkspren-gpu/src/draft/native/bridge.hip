@@ -98,7 +98,7 @@ struct InkDraft {
         });
     }
 
-    DSparkDraft propose(int32_t root, int32_t pos) {
+    DSparkDraft propose(int32_t root, int32_t pos, float temp, float top_p, uint64_t rng_seed) {
         if (root < 0 || root >= VOCAB_UNPADDED) throw std::runtime_error("invalid draft root ID");
         return ds_or_df([&](auto &d) {
             if (d.length() != pos) throw std::runtime_error("draft root does not match the committed frontier");
@@ -106,7 +106,12 @@ struct InkDraft {
                 check(hipMemcpyAsync(packed_row, embedding + size_t(root) * embedding_bytes,
                                      embedding_bytes, hipMemcpyHostToDevice, stream));
             }
-            const auto draft = d.draft(root, pos);
+            DSparkDraft draft{};
+            if constexpr (std::is_same_v<std::decay_t<decltype(d)>, DFlash2Drafter>) {
+                draft = d.draft(root, pos, temp, top_p, rng_seed);
+            } else {
+                draft = d.draft(root, pos);
+            }
             check(hipGetLastError());
             if (!draft.tokens) throw std::runtime_error("draft did not return device proposals");
             return draft;
@@ -202,14 +207,36 @@ extern "C" int ink_draft_commit(InkDraft *draft, const uint16_t *features,
 }
 
 extern "C" int ink_draft_propose(InkDraft *draft, int32_t root, int32_t pos,
+                                 float temp, float top_p, uint64_t rng_seed,
                                  const int32_t **tokens, const float **conf,
+                                 const int32_t **cand_idx, const float **cand_probs,
                                  char *error, size_t len) {
     *tokens = nullptr;
     if (conf) *conf = nullptr;
+    if (cand_idx) *cand_idx = nullptr;
+    if (cand_probs) *cand_probs = nullptr;
     return guard(error, len, [&] {
-        const auto result = draft->propose(root, pos);
+        const auto result = draft->propose(root, pos, temp, top_p, rng_seed);
         *tokens = result.tokens;
         if (conf) *conf = result.conf;
+        if (cand_idx) *cand_idx = result.cand_idx;
+        if (cand_probs) *cand_probs = result.cand_probs;
+    });
+}
+
+extern "C" int ink_draft_read_dists(InkDraft *draft, int32_t steps,
+                                    int32_t *idx_out, float *probs_out,
+                                    char *error, size_t len) {
+    if (steps <= 0 || steps > INK_DRAFT_PROPOSAL) return 0;
+    const auto *df = std::get_if<DFlash2Drafter>(&draft->producer);
+    if (!df) return 1;
+    const size_t n = (size_t)steps * 16;
+    return guard(error, len, [&] {
+        check(hipMemcpyAsync(idx_out, df->debug_cand_idx(), n * sizeof(int32_t),
+                             hipMemcpyDeviceToHost, draft->stream));
+        check(hipMemcpyAsync(probs_out, df->debug_cand_probs(), n * sizeof(float),
+                             hipMemcpyDeviceToHost, draft->stream));
+        check(hipStreamSynchronize(draft->stream));
     });
 }
 

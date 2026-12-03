@@ -31,14 +31,17 @@ impl Sampler {
 
     pub fn set_rng(&mut self, state: SamplerRng) { self.state = state; }
 
-    fn next_f32(&mut self) -> f32 {
-        // splitmix64
+    /// Advance the RNG and return a fresh 64-bit seed (used to seed GPU draft sampling).
+    pub fn next_seed(&mut self) -> u64 {
         self.state.0 = self.state.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 40) as f32 / (1u64 << 24) as f32
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        (self.next_seed() >> 40) as f32 / (1u64 << 24) as f32
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
@@ -110,6 +113,60 @@ impl Sampler {
     /// Returns `None` when the 256-slot cutoff buffer overflowed or didn't cover `top_k`/`top_p`,
     /// signaling the caller to fall back to a full-row CPU readback.
     pub fn sample_candidates(&mut self, buf: &[u32]) -> Option<u32> {
+        let n = self.prepare_gpu_candidates(buf)?;
+        Some(self.draw_normalized_candidates(n))
+    }
+
+    /// Lossless speculative rejection verification over GPU-extracted top candidates.
+    /// Returns `None` when the candidate buffer requires full-row CPU fallback; otherwise
+    /// returns `Ok(())` if `draft_tok` is accepted with `min(1, p_target(d) / q_draft(d))`,
+    /// or `Err(bonus)` sampled from `norm(max(0, p_target - q_draft))`.
+    pub fn verify_draft_candidates(
+        &mut self,
+        buf: &[u32],
+        draft_tok: u32,
+        draft_dist: &[(u32, f32)],
+    ) -> Option<Result<(), u32>> {
+        let n = self.prepare_gpu_candidates(buf)?;
+        Some(self.verify_normalized_candidates(n, draft_tok, draft_dist))
+    }
+
+    /// Lossless speculative rejection verification over full-vocab target logits.
+    pub fn verify_draft_logits(
+        &mut self,
+        logits: &[f32],
+        draft_tok: u32,
+        draft_dist: &[(u32, f32)],
+    ) -> Result<(), u32> {
+        let k = self.top_k.min(logits.len());
+        if k == 0 {
+            return Err(0);
+        }
+        self.cand.clear();
+        let mut floor = f32::NEG_INFINITY;
+        let mut floor_at = 0;
+        for (i, &x) in logits.iter().enumerate() {
+            if self.cand.len() < k {
+                self.cand.push((x, i as u32));
+                if self.cand.len() == 1 || x.total_cmp(&floor) == Ordering::Less {
+                    floor = x;
+                    floor_at = self.cand.len() - 1;
+                }
+            } else if x.total_cmp(&floor) == Ordering::Greater {
+                self.cand[floor_at] = (x, i as u32);
+                floor_at = (0..k)
+                    .min_by(|&a, &b| self.cand[a].0.total_cmp(&self.cand[b].0))
+                    .unwrap();
+                floor = self.cand[floor_at].0;
+            }
+        }
+        self.cand
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let n = self.normalize_sorted_candidates(self.softcap);
+        self.verify_normalized_candidates(n, draft_tok, draft_dist)
+    }
+
+    fn prepare_gpu_candidates(&mut self, buf: &[u32]) -> Option<usize> {
         if buf.len() < 516 {
             return None;
         }
@@ -130,7 +187,7 @@ impl Sampler {
             .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         if self.top_k <= count {
             self.cand.truncate(self.top_k);
-            return Some(self.sample_sorted_candidates(self.softcap));
+            return Some(self.normalize_sorted_candidates(self.softcap));
         }
         // top_k > count: safe when top_p < 1.0 and our candidates already cover top_p * Z.
         if self.top_p < 1.0 {
@@ -152,20 +209,19 @@ impl Sampler {
             }
             if n > 0 {
                 let total: f32 = self.cand[..n].iter().map(|slot| slot.0).sum();
-                let mut r = self.next_f32() * total;
-                for slot in &self.cand[..n] {
-                    r -= slot.0;
-                    if r <= 0.0 {
-                        return Some(slot.1);
+                if total > 0.0 {
+                    let inv = 1.0 / total;
+                    for slot in &mut self.cand[..n] {
+                        slot.0 *= inv;
                     }
                 }
-                return Some(self.cand[n - 1].1);
+                return Some(n);
             }
         }
         None
     }
 
-    fn sample_sorted_candidates(&mut self, softcap: f32) -> u32 {
+    fn normalize_sorted_candidates(&mut self, softcap: f32) -> usize {
         // Softcap, temperature and softmax happen in the candidate slots themselves.
         let c = softcap;
         let t = self.temp;
@@ -189,7 +245,17 @@ impl Sampler {
             }
         }
         let total: f32 = self.cand[..n].iter().map(|slot| slot.0).sum();
-        let mut r = self.next_f32() * total;
+        if total > 0.0 {
+            let inv = 1.0 / total;
+            for slot in &mut self.cand[..n] {
+                slot.0 *= inv;
+            }
+        }
+        n
+    }
+
+    fn draw_normalized_candidates(&mut self, n: usize) -> u32 {
+        let mut r = self.next_f32();
         for slot in &self.cand[..n] {
             r -= slot.0;
             if r <= 0.0 {
@@ -197,6 +263,56 @@ impl Sampler {
             }
         }
         self.cand[n - 1].1
+    }
+
+    fn verify_normalized_candidates(
+        &mut self,
+        n: usize,
+        draft_tok: u32,
+        draft_dist: &[(u32, f32)],
+    ) -> Result<(), u32> {
+        if draft_dist.is_empty() {
+            let picked = self.draw_normalized_candidates(n);
+            return if picked == draft_tok { Ok(()) } else { Err(picked) };
+        }
+        let p_d = self.cand[..n]
+            .iter()
+            .find(|slot| slot.1 == draft_tok)
+            .map_or(0.0, |slot| slot.0);
+        let q_d = draft_dist
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map_or(0.0, |&(_, q)| q.max(0.0));
+        let u = self.next_f32();
+        if q_d > 0.0 && u * q_d < p_d {
+            return Ok(());
+        }
+        // Reject: sample bonus token from residual distribution norm(max(0, p_target - q_draft)).
+        let mut res_sum = 0.0f32;
+        for slot in &mut self.cand[..n] {
+            let q = draft_dist
+                .iter()
+                .find(|&&(id, _)| id == slot.1)
+                .map_or(0.0, |&(_, q)| q.max(0.0));
+            let r = (slot.0 - q).max(0.0);
+            slot.0 = r;
+            res_sum += r;
+        }
+        if res_sum > 0.0 {
+            let mut r = self.next_f32() * res_sum;
+            for slot in &self.cand[..n] {
+                r -= slot.0;
+                if r <= 0.0 {
+                    return Err(slot.1);
+                }
+            }
+        }
+        Err(self.cand[n - 1].1)
+    }
+
+    fn sample_sorted_candidates(&mut self, softcap: f32) -> u32 {
+        let n = self.normalize_sorted_candidates(softcap);
+        self.draw_normalized_candidates(n)
     }
 }
 
@@ -214,6 +330,56 @@ mod tests {
         let mut sampled = Sampler::new(0.7, 64, 0.95, 0.0, 42);
         for _ in 0..64 {
             assert_ne!(sampled.sample_excluding(&logits, 1), 1);
+        }
+    }
+
+    #[test]
+    fn verify_draft_logits_preserves_target_distribution_and_acceptance() {
+        // Target distribution p over 4 tokens: ~[0.50, 0.30, 0.15, 0.05]
+        let p = [0.50f32, 0.30, 0.15, 0.05];
+        let logits = p.map(f32::ln);
+        // Deliberately mismatched draft distribution q (shifted mass + one out-of-support token)
+        let q = [(0u32, 0.35f32), (1, 0.45), (2, 0.15), (3, 0.05)];
+        let expected_accept: f32 = (0..4).map(|i| p[i].min(q[i].1)).sum(); // 0.35 + 0.30 + 0.15 + 0.05 = 0.85
+
+        let mut sampler = Sampler::new(1.0, 64, 1.0, 0.0, 12345);
+        let mut draft_rng = Sampler::new(1.0, 64, 1.0, 0.0, 99999);
+        let trials = 200_000usize;
+        let mut counts = [0usize; 4];
+        let mut accepts = 0usize;
+
+        for _ in 0..trials {
+            let mut u = draft_rng.next_f32();
+            let mut d = q[3].0;
+            for &(id, prob) in &q {
+                u -= prob;
+                if u <= 0.0 {
+                    d = id;
+                    break;
+                }
+            }
+            let emitted = match sampler.verify_draft_logits(&logits, d, &q) {
+                Ok(()) => {
+                    accepts += 1;
+                    d
+                }
+                Err(bonus) => bonus,
+            };
+            counts[emitted as usize] += 1;
+        }
+
+        let obs_accept = accepts as f32 / trials as f32;
+        assert!(
+            (obs_accept - expected_accept).abs() < 0.005,
+            "acceptance rate {obs_accept:.4} != expected {expected_accept:.4}"
+        );
+        for i in 0..4 {
+            let obs = counts[i] as f32 / trials as f32;
+            assert!(
+                (obs - p[i]).abs() < 0.005,
+                "token {i} prob {obs:.4} != target {:.4}",
+                p[i]
+            );
         }
     }
 }
