@@ -179,6 +179,77 @@ impl Default for ConcurrencyOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhtStyle {
+    Wht2,
+    Quest,
+    Wht4,
+    #[default]
+    Kexact,
+}
+
+/// WHT sparse KV4, indexer, Salsa oracle, MoE spill, and diagnostic options (GPU backends).
+#[derive(Clone, Debug)]
+pub struct SparseOptions {
+    pub wht_style: WhtStyle,
+    pub wht_top: usize,
+    pub wht_decode_top: Option<usize>,
+    pub wht_stratify: u32,
+    pub wht_centroid: bool,
+    pub wht_dc_mean: bool,
+    pub wht_cold_cache_pages: Option<usize>,
+    pub wht_v_only_cache: bool,
+    pub wht_cold_async_dma: bool,
+    pub wht_adaptive_top: bool,
+    pub wht_adaptive_max_top: usize,
+    pub wht_cross_pass_pin: u32,
+    pub indexer_path: Option<PathBuf>,
+    pub indexer_hybrid_top: usize,
+    pub indexer_tap_dir: Option<PathBuf>,
+    pub indexer_tap_queries: usize,
+    pub salsa_oracle: bool,
+    pub salsa_oracle_top: usize,
+    pub salsa_oracle_threads: usize,
+    pub max_wide_width: Option<usize>,
+    pub weight_budget_mib: Option<usize>,
+    pub expert_hot_slots: usize,
+    pub expert_prefetch: bool,
+    pub loop_diag: Option<PathBuf>,
+    pub loop_diag_every: usize,
+}
+
+impl Default for SparseOptions {
+    fn default() -> Self {
+        Self {
+            wht_style: WhtStyle::Kexact,
+            wht_top: 64,
+            wht_decode_top: None,
+            wht_stratify: 16,
+            wht_centroid: false,
+            wht_dc_mean: false,
+            wht_cold_cache_pages: None,
+            wht_v_only_cache: true,
+            wht_cold_async_dma: false,
+            wht_adaptive_top: false,
+            wht_adaptive_max_top: 256,
+            wht_cross_pass_pin: 0,
+            indexer_path: None,
+            indexer_hybrid_top: 0,
+            indexer_tap_dir: None,
+            indexer_tap_queries: 128,
+            salsa_oracle: false,
+            salsa_oracle_top: 24,
+            salsa_oracle_threads: 6,
+            max_wide_width: None,
+            weight_budget_mib: None,
+            expert_hot_slots: 0,
+            expert_prefetch: false,
+            loop_diag: None,
+            loop_diag_every: 8,
+        }
+    }
+}
+
 pub mod parking {
     use std::{path::PathBuf, time::Duration};
 
@@ -282,6 +353,7 @@ pub struct Opts {
     pub kv_v8_on_spill: bool,
     pub kv4: Option<Kv4Selection>,
     pub kv_exact: bool,
+    pub sparse: SparseOptions,
     pub reuse_prefix_tokens: Option<usize>,
     pub local_slots: bool,
     pub guidance: Guidance,

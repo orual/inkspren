@@ -21,8 +21,22 @@ struct alignas(16) Wht2 {
     ink_f16 sc_sk[subblocks], sc_kmean, sc_vmean;
     uint count, page_id, pad0;
 };
+struct alignas(16) Wht4Sub16 {
+    uint k_sk[16][16], k_mean4[16], v_mean4[16];
+    ink_f16 sc_sk[16], sc_kmean, sc_vmean;
+    uint count, page_id, pad0;
+};
+struct alignas(16) KExactPage {
+    uint k_codes[page_rows][16];
+    ink_f16 sc_k[page_rows];
+    uint k_mean4[16], v_mean4[16];
+    ink_f16 sc_kmean, sc_vmean;
+    uint count, page_id, pad0;
+};
 static_assert(sizeof(Quest) == 528 && offsetof(Quest, count) == 520);
 static_assert(sizeof(Wht2) == 416 && offsetof(Wht2, count) == 404);
+static_assert(sizeof(Wht4Sub16) == 1200 && offsetof(Wht4Sub16, count) == 1188);
+static_assert(sizeof(KExactPage) == 8592 && offsetof(KExactPage, count) == 8580);
 
 __device__ inline float coord(const uint32_t *codes, const ink_f16 *scales,
                              pool::Layout l, uint g, uint t, uint d, bool v) {
@@ -77,6 +91,56 @@ __device__ inline void summarize(Wht2 &out, const uint32_t *codes, const ink_f16
     if (d == 0) { out.count = count; out.page_id = page; out.pad0 = 0; }
 }
 
+__device__ inline void summarize(Wht4Sub16 &out, const uint32_t *codes, const ink_f16 *scales,
+                                 pool::Layout l, uint count, uint page, uint g, uint d, float *scratch) {
+    pool::Wave32 wave;
+    constexpr uint subs = 16;
+    const uint sub_rows = l.page_rows / subs;
+    float ks = 0.f, vs = 0.f;
+    for (uint s = 0; s < subs; ++s) {
+        const uint begin = s * sub_rows, end = min(count, begin + sub_rows);
+        if (end > begin) {
+            float sub_sum = 0.f;
+            for (uint t = begin; t < end; ++t) sub_sum += coord(codes, scales, l, g, t, d, false);
+            ks += sub_sum;
+            pool::pack(wave, sub_sum / float(end - begin), 4, d, scratch, out.k_sk[s], out.sc_sk + s);
+        } else {
+            if ((d & 7u) == 0) out.k_sk[s][d >> 3] = 0;
+            if (d == 0) out.sc_sk[s] = ink_to_f16(0);
+        }
+    }
+    for (uint t = 0; t < count; ++t) vs += coord(codes, scales, l, g, t, d, true);
+    const float inv = 1.f / float(count);
+    pool::pack(wave, ks * inv, 4, d, scratch, out.k_mean4, &out.sc_kmean);
+    pool::pack(wave, vs * inv, 4, d, scratch, out.v_mean4, &out.sc_vmean);
+    if (d == 0) { out.count = count; out.page_id = page; out.pad0 = 0; }
+}
+
+__device__ inline void summarize(KExactPage &out, const uint32_t *codes, const ink_f16 *scales,
+                                 pool::Layout l, uint count, uint page, uint g, uint d, float *scratch) {
+    pool::Wave32 wave;
+    // Thread d (0..127) copies row d's exact 4-bit KV4 key codes + scale directly.
+    if (d < count) {
+        const uint32_t *src = codes + l.word(0, 0, g, false, d);
+        #pragma unroll
+        for (uint w = 0; w < 16; ++w) out.k_codes[d][w] = src[w];
+        out.sc_k[d] = scales[l.scale(0, 0, g, false, d)];
+    } else {
+        #pragma unroll
+        for (uint w = 0; w < 16; ++w) out.k_codes[d][w] = 0u;
+        out.sc_k[d] = ink_to_f16(0.f);
+    }
+    float ks = 0.f, vs = 0.f;
+    for (uint t = 0; t < count; ++t) {
+        ks += coord(codes, scales, l, g, t, d, false);
+        vs += coord(codes, scales, l, g, t, d, true);
+    }
+    const float inv = 1.f / float(count);
+    pool::pack(wave, ks * inv, 4, d, scratch, out.k_mean4, &out.sc_kmean);
+    pool::pack(wave, vs * inv, 4, d, scratch, out.v_mean4, &out.sc_vmean);
+    if (d == 0) { out.count = count; out.page_id = page; out.pad0 = 0; }
+}
+
 __device__ inline float quest_score(const Quest &s, const float *q, const float *sink, uint lane) {
     const float mn = ink_from_f16(s.sc_kmin), mx = ink_from_f16(s.sc_kmax);
     float best = -INFINITY;
@@ -117,6 +181,12 @@ __device__ inline float centroid(const Quest &s, uint d, bool v) {
              : float(s.k_mean[d]) * ink_from_f16(s.sc_kmean);
 }
 __device__ inline float centroid(const Wht2 &s, uint d, bool v) {
+    return pool::unpack(v ? s.v_mean4 : s.k_mean4, ink_from_f16(v ? s.sc_vmean : s.sc_kmean), 4, d);
+}
+__device__ inline float centroid(const Wht4Sub16 &s, uint d, bool v) {
+    return pool::unpack(v ? s.v_mean4 : s.k_mean4, ink_from_f16(v ? s.sc_vmean : s.sc_kmean), 4, d);
+}
+__device__ inline float centroid(const KExactPage &s, uint d, bool v) {
     return pool::unpack(v ? s.v_mean4 : s.k_mean4, ink_from_f16(v ? s.sc_vmean : s.sc_kmean), 4, d);
 }
 

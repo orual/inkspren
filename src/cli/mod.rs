@@ -105,7 +105,7 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
             }
         }
     }
-    for setting in startup::SETTING_FIELDS {
+    for setting in startup::setting_fields() {
         if let Some(value) = explicit_value(parsed, setting) {
             if let Some(error) = startup::unsupported(setting, backend, &value) {
                 return Err(error);
@@ -214,8 +214,7 @@ pub(crate) fn ignored_warnings(command: &str, parsed: &startup::Parsed) -> Vec<s
 
 /// [`ignored_warnings`] for an explicit backend, so the policy can be checked on any machine.
 pub(crate) fn ignored_warnings_on(backend: startup::Backend, command: &str, parsed: &startup::Parsed) -> Vec<startup::IgnoredSetting> {
-    let mut warnings: Vec<startup::IgnoredSetting> = startup::SETTING_FIELDS
-        .iter()
+    let mut warnings: Vec<startup::IgnoredSetting> = startup::setting_fields()
         .filter_map(|setting| {
             let origin = parsed.origin(setting)?;
             let fallback = startup::ignored(setting, backend, command)?;
@@ -238,8 +237,7 @@ pub(crate) fn ignored_warnings_on(backend: startup::Backend, command: &str, pars
 /// Warnings for explicitly set settings the cartridge action does not use.
 fn cartridge_warnings(args: &cartridge::CartridgeArgs, parsed: &startup::Parsed) -> Vec<startup::IgnoredSetting> {
     let backend = startup::Backend::current();
-    startup::SETTING_FIELDS
-        .iter()
+    startup::setting_fields()
         .filter_map(|setting| {
             let origin = parsed.origin(setting)?;
             if args.uses_setting(setting) {
@@ -319,6 +317,33 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         kv_v8_on_spill: c.kv_v8_on_spill,
         kv4,
         kv_exact,
+        sparse: inkspren_core::runtime::SparseOptions {
+            wht_style: c.wht_style.into(),
+            wht_top: c.wht_top,
+            wht_decode_top: c.wht_decode_top,
+            wht_stratify: c.wht_stratify,
+            wht_centroid: c.wht_centroid.unwrap_or(false),
+            wht_dc_mean: c.wht_dc_mean,
+            wht_cold_cache_pages: c.wht_cold_cache_pages,
+            wht_v_only_cache: c.wht_v_only_cache.unwrap_or(true),
+            wht_cold_async_dma: c.wht_cold_async_dma,
+            wht_adaptive_top: c.wht_adaptive_top,
+            wht_adaptive_max_top: c.wht_adaptive_max_top,
+            wht_cross_pass_pin: c.wht_cross_pass_pin,
+            indexer_path: c.indexer_path.clone(),
+            indexer_hybrid_top: c.indexer_hybrid_top,
+            indexer_tap_dir: c.indexer_tap_dir.clone(),
+            indexer_tap_queries: c.indexer_tap_queries,
+            salsa_oracle: c.salsa_oracle,
+            salsa_oracle_top: c.salsa_oracle_top,
+            salsa_oracle_threads: c.salsa_oracle_threads,
+            max_wide_width: c.max_wide_width,
+            weight_budget_mib: c.weight_budget_mib,
+            expert_hot_slots: c.expert_hot_slots,
+            expert_prefetch: c.expert_prefetch,
+            loop_diag: c.loop_diag.clone(),
+            loop_diag_every: c.loop_diag_every,
+        },
         reuse_prefix_tokens: c.reuse_prefix_tokens,
         local_slots: c.local_slots,
         guidance: selected_guidance,
@@ -614,7 +639,7 @@ pub(crate) fn main() -> Result<()> {
     let parsed = parse_layers(argv)?;
     let command = parsed.command.as_str().to_string();
     let backend = startup::Backend::current();
-    let set_in = |origin| startup::SETTING_FIELDS.iter().filter(|s| parsed.origin(s) == Some(origin)).count();
+    let set_in = |origin| startup::setting_fields().filter(|s| parsed.origin(s) == Some(origin)).count();
     tracing::info!(command, backend = %backend, cli = set_in(startup::Origin::Cli), env = set_in(startup::Origin::Env), file = set_in(startup::Origin::File), "layers resolved");
     let mut options = startup_options(&command, &parsed)?;
     for warning in ignored_warnings(&command, &parsed) {

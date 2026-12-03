@@ -18,8 +18,7 @@ pub(crate) const OOM_STATUS: RawStatus = sys::hipError_t::hipErrorOutOfMemory;
 #[cfg(test)]
 pub(crate) const INVALID_VALUE_STATUS: RawStatus = sys::hipError_t::hipErrorInvalidValue;
 #[cfg(test)]
-pub(crate) const ILLEGAL_ADDRESS_STATUS: RawStatus =
-    sys::hipError_t::hipErrorIllegalAddress;
+pub(crate) const ILLEGAL_ADDRESS_STATUS: RawStatus = sys::hipError_t::hipErrorIllegalAddress;
 
 #[cfg(feature = "serve")]
 pub(crate) fn context_lost(error: &Error) -> bool {
@@ -59,10 +58,7 @@ pub(crate) fn free_sync(raw: u64) -> std::result::Result<(), Error> {
     result::free_sync(raw)
 }
 
-pub(crate) fn malloc_async(
-    stream: &Stream,
-    bytes: usize,
-) -> std::result::Result<u64, Error> {
+pub(crate) fn malloc_async(stream: &Stream, bytes: usize) -> std::result::Result<u64, Error> {
     result::malloc_async(bytes, stream.hip_stream())
 }
 
@@ -109,20 +105,20 @@ pub(crate) fn load_module(
 }
 
 #[cfg(test)]
-pub(crate) fn compile_module(
-    ctx: &Arc<Context>,
-    source: &str,
-) -> crate::Result<Arc<Module>> {
+pub(crate) fn compile_module(ctx: &Arc<Context>, source: &str) -> crate::Result<Arc<Module>> {
+    use smol_str::ToSmolStr;
+
     let arch = ctx.gfx_arch()?;
     let base_arch = arch.split(':').next().unwrap_or(&arch).to_string();
     let opts = rocmrc::hiprtc::CompileOptions {
         arch: Some(base_arch),
         ..Default::default()
     };
-    let hsaco = rocmrc::hiprtc::compile_hsaco_with_opts(source, hsaco_tag_for(ctx), opts)
-        .map_err(|err| crate::GpuErrorKind::KernelCompile {
-            detail: err.to_string().into(),
-        })?;
+    let hsaco = rocmrc::hiprtc::compile_hsaco_with_opts(source, hsaco_tag_for(ctx), opts).map_err(
+        |err| crate::GpuErrorKind::KernelCompile {
+            detail: err.to_smolstr(),
+        },
+    )?;
     Ok(ctx.load_module(hsaco)?)
 }
 
@@ -428,10 +424,7 @@ pub(crate) unsafe fn instantiate_graph(graph: RawGraph) -> Result<RawGraphExec, 
     Ok(exec)
 }
 
-pub(crate) unsafe fn launch_graph(
-    exec: RawGraphExec,
-    stream: &Stream,
-) -> Result<(), Error> {
+pub(crate) unsafe fn launch_graph(exec: RawGraphExec, stream: &Stream) -> Result<(), Error> {
     unsafe { result::graph::launch(exec, stream.hip_stream()) }
 }
 pub(crate) unsafe fn destroy_graph(graph: RawGraph) -> Result<(), Error> {
@@ -450,9 +443,11 @@ pub(crate) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error> {
 }
 
 #[allow(dead_code)]
-pub(crate) const Q4_FEATURE_ERROR: &str = "Q4_K_M requires a build with --features rocm-q4 (or default features)";
+pub(crate) const Q4_FEATURE_ERROR: &str =
+    "Q4_K_M requires a build with --features rocm-q4 (or default features)";
 #[allow(dead_code)]
-pub(crate) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features rocm-iq3 (or default features)";
+pub(crate) const IQ3_FEATURE_ERROR: &str =
+    "IQ3 requires a build with --features rocm-iq3 (or default features)";
 
 #[cfg(test)]
 mod unit_tests {
@@ -461,14 +456,8 @@ mod unit_tests {
     #[test]
     fn arch_matches_single_and_multi_target_lists() {
         assert!(arch_matches_compiled("gfx1151", "gfx1151"));
-        assert!(arch_matches_compiled(
-            "gfx1151:sramecc-:xnack-",
-            "gfx1151"
-        ));
-        assert!(arch_matches_compiled(
-            "gfx1151:xnack-",
-            "gfx1201, gfx1151"
-        ));
+        assert!(arch_matches_compiled("gfx1151:sramecc-:xnack-", "gfx1151"));
+        assert!(arch_matches_compiled("gfx1151:xnack-", "gfx1201, gfx1151"));
         assert!(arch_matches_compiled("gfx1201", "gfx1201,gfx1151"));
         assert!(!arch_matches_compiled("gfx1151", "gfx1201"));
         assert!(!arch_matches_compiled("gfx1100", "gfx1201,gfx1151"));

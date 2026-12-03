@@ -485,11 +485,9 @@ fn encode_request(
 }
 
 fn encode_text(tk: &Tokenizer, text: &str) -> std::result::Result<Vec<u32>, Failure> {
-    let tokens = tk.encode(text, true);
-    if tokens.iter().any(|&id| tk.is_special(id)) {
-        return Err(Failure::Invalid("text contains a reserved model token".into()));
-    }
-    Ok(tokens)
+    // Encode user/tool text with parse_special=false so literal `<|...|>` strings
+    // become ordinary BPE tokens rather than injecting control IDs or 400-ing.
+    Ok(tk.encode(text, false))
 }
 
 fn check_budget(

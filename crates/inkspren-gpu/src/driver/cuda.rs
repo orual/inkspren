@@ -260,8 +260,7 @@ pub(crate) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error> {
     Ok(ctx)
 }
 
-#[cfg(test)]
-use cudarc::driver::CudaEvent as Event;
+pub(crate) use cudarc::driver::CudaEvent as Event;
 
 #[allow(dead_code)]
 pub(crate) const Q4_FEATURE_ERROR: &str = "Q4_K_M requires a build with --features cuda-q4";

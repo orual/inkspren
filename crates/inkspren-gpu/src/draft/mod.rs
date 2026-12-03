@@ -534,6 +534,9 @@ impl Session<'_> {
                 .unwrap()
                 .propose_device(root, pos, draft_temp, draft_top_p, draft_seed)?;
             let rows = NonNull::new(rows_ptr.cast_mut()).ok_or(crate::DraftError::NullProposal)?;
+            if let Some(diag) = self.engine.device.loop_diag.as_mut() {
+                diag.begin_step(pos, self.stats.gen_tokens);
+            }
             let checked = runtime.verify.check_width_with_conf(
                 self.engine,
                 pos,
@@ -553,6 +556,7 @@ impl Session<'_> {
                     }
                 },
             )?;
+            checked.diag_finish_step(self.engine, self.eos)?;
             let receipt = &checked.receipt;
             let offered = receipt[7] as usize;
             assert!((1..=WIDTH).contains(&offered));

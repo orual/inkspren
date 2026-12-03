@@ -31,6 +31,7 @@ impl PagedCapture {
         layer: usize,
         weight: usize,
         remaining: usize,
+        xin: [u32; 3],
     ) -> Result<()> {
         let graph = driver::end_graph_capture(&self.stream)?;
         self.total_nodes += driver::graph_nodes(graph)?;
@@ -41,6 +42,7 @@ impl PagedCapture {
             layer,
             weight,
             remaining,
+            xin,
         });
         driver::begin_graph_capture(&self.stream)?;
         Ok(())
@@ -562,6 +564,18 @@ impl Step<'_> {
                 self.weight = cut.weight;
                 self.sliding = false;
                 self.arena_index = 0;
+                self.last_attn_xin = cut.xin;
+                if self.device.indexer.is_some() {
+                    let (arenas, arena_stride) = self.act_rows(cut.remaining);
+                    self.project_indexer_keys(
+                        cut.slot,
+                        pos,
+                        width,
+                        arenas,
+                        arena_stride,
+                        cut.xin[1],
+                    )?;
+                }
                 let base = self.attention_args(
                     pos,
                     Visit {
@@ -806,6 +820,50 @@ impl Checked {
                 e.sample(sampler)
             }
         }
+    }
+
+    pub(crate) fn diag_finish_step(&self, e: &mut Engine, eos: u32) -> Result<()> {
+        if !e.device.loop_diag.as_ref().is_some_and(|d| d.is_active()) {
+            return Ok(());
+        }
+        let ar = e.arena;
+        let phys_row = self.width - 1;
+        let fout_off = ar.rows(phys_row..phys_row + 1).start + ar.fout as usize;
+        let logits_off = match self.head {
+            VerifyHead::SampledBatch(logits) | VerifyHead::GreedyBatch(logits) => {
+                logits.at(0) as usize
+            }
+            VerifyHead::Greedy | VerifyHead::Sampled => {
+                let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+                step.weight = super::OUTPUT_SET;
+                step.device.bind(step.model, step.weight)?;
+                step.project_mixed_head(fout_off as u32)?;
+                ar.logits as usize
+            }
+        };
+        if let Some(mut diag) = e.device.loop_diag.take() {
+            let res = diag.finish_step(
+                &e.device.stream,
+                e.device.active_act(),
+                fout_off,
+                logits_off,
+                e.model.n_vocab,
+                e.model.softcap,
+                eos,
+            );
+            e.device.loop_diag = Some(diag);
+            if let Some((entropy, margin, max_cos_hist, far_pages)) = res? {
+                if let Some(sel) = e
+                    .pager
+                    .as_mut()
+                    .and_then(|p| p.wht.as_mut())
+                    .and_then(|w| w.selection.as_mut())
+                {
+                    sel.update_adaptive_top(entropy, margin, max_cos_hist, far_pages);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_draft(

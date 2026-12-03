@@ -115,6 +115,10 @@ pub(super) struct Step<'a> {
     ms_visit: Option<Visit>,
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     shared_history: Option<&'a crate::serve::sharing::Master>,
+    indexer_tap: Option<&'a mut crate::indexer_tap::IndexerTap>,
+    l5_tap: Option<&'a mut crate::l5_tap::L5Tap>,
+    l5_inject: Option<&'a crate::l5_tap::L5Inject>,
+    last_attn_xin: [u32; 3],
 }
 
 impl<'a> Step<'a> {
@@ -196,6 +200,10 @@ impl<'a> Step<'a> {
             ms_visit: None,
             #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
             shared_history: None,
+            indexer_tap: None,
+            l5_tap: None,
+            l5_inject: None,
+            last_attn_xin: [0; 3],
         }
     }
 
@@ -209,6 +217,68 @@ impl<'a> Step<'a> {
 
     pub(super) fn use_pager(&mut self, pager: Option<&'a mut super::cache::pager::Pager>) {
         self.pager = pager;
+    }
+
+    pub(super) fn use_indexer_tap(&mut self, tap: Option<&'a mut crate::indexer_tap::IndexerTap>) {
+        self.indexer_tap = tap;
+    }
+
+    pub(super) fn use_l5_tap(&mut self, tap: Option<&'a mut crate::l5_tap::L5Tap>) {
+        self.l5_tap = tap;
+    }
+
+    pub(super) fn use_l5_inject(&mut self, inject: Option<&'a crate::l5_tap::L5Inject>) {
+        self.l5_inject = inject;
+    }
+
+    fn handle_l5_hooks(&mut self, positions: Range<usize>, out: usize) -> Result<()> {
+        if self.l5_tap.is_none() && self.l5_inject.is_none() {
+            return Ok(());
+        }
+        let (arenas, arena_stride) = self.act_rows(positions.len());
+        if let Some(tap) = self.l5_tap.as_deref_mut() {
+            tap.record_l5(
+                self.device,
+                positions.clone(),
+                arenas.clone(),
+                arena_stride,
+                out,
+            )?;
+        }
+        if let Some(inject) = self.l5_inject {
+            inject.apply_l5(self.device, positions, arenas, arena_stride, out)?;
+        }
+        Ok(())
+    }
+
+    fn project_indexer_keys(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        rows: usize,
+        arenas: Range<usize>,
+        arena_stride: u32,
+        xk_off: u32,
+    ) -> Result<()> {
+        let stream = self.device.stream.clone();
+        let Some(idx) = self.device.indexer.as_mut() else {
+            return Ok(());
+        };
+        if idx.visit_index(slot).is_none() {
+            return Ok(());
+        }
+        idx.reserve_keys(&stream, slot, start_pos + rows)?;
+        let arena_base = if rows <= 1 {
+            0
+        } else {
+            (rows - 1) as u32 * arena_stride
+        };
+        let Some(args) =
+            idx.proj_k_args(&stream, slot, start_pos, rows, arena_base, arena_stride, xk_off)
+        else {
+            return Ok(());
+        };
+        self.go_in(KernelId::IndexerProjK, &args, (rows, 1, 1), 256, arenas, 0)
     }
 
     fn paged_attention(
@@ -432,7 +502,7 @@ impl<'a> Step<'a> {
             |device: &mut Device, name, args: &ArgPack, grid, kv: Option<&mut Buffer<u16>>| {
                 launch(device, name, args, grid, 128, kv)
             };
-        let prepared = WhtArgs {
+        let mut prepared = WhtArgs {
             chunk: base,
             visit: slot as u32,
             mode: pool.mode,
@@ -440,6 +510,7 @@ impl<'a> Step<'a> {
             valid_rows: 0,
             first_row: 0,
             row_count: 0,
+            dc_mean: pool.dc_mean_addr(self.device, slot),
         };
         let packed = |a| ArgPack::new(&[a]);
         let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
@@ -454,6 +525,18 @@ impl<'a> Step<'a> {
             (NKV as u32, 1, 1),
             kv8.then_some(&mut pager.current),
         )?;
+        if pos == 0 {
+            if let Some(addr) = pool.ensure_dc_mean_buf(self.device, slot)? {
+                prepared.dc_mean = addr;
+                issue(
+                    self.device,
+                    KernelId::WhtComputeDcMeanArena,
+                    &packed(prepared),
+                    (NKV as u32, 1, 1),
+                    None,
+                )?;
+            }
+        }
         let head_grid = (rows as u32, NKV as u32, 1);
         // Compute exact recent partials before the sparse query transform overwrites Q/R.
         let recent = if let Some(recent) = &mut pool.recent {
@@ -505,18 +588,204 @@ impl<'a> Step<'a> {
         } else {
             (0, None)
         };
+        let indexer_xq_off = self.last_attn_xin[0];
+        let salsa_q_off = self.ar.q as usize;
+        let salsa_sink_off = self.ar.sink as usize;
+        let salsa_act_start = act.start;
+        let salsa_stride = self.ar.stride as usize;
+        let salsa_oracle = &mut pool.salsa_oracle;
+        let cross_pass = if rows <= 8 {
+            if let Some(s) = &mut pool.selection {
+                s.prepare_cross_pass(self.device, slot, far_pages(pos))?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
+            if rows <= 8 && device.loop_diag.as_ref().is_some_and(|d| d.is_active()) {
+                if let Some(mut diag) = device.loop_diag.take() {
+                    let res = diag.record_visit_residual(
+                        &stream,
+                        device.active_act(),
+                        salsa_act_start,
+                        salsa_stride,
+                        rows,
+                        indexer_xq_off,
+                        slot,
+                    );
+                    device.loop_diag = Some(diag);
+                    res?;
+                }
+            }
             let groups = if independent { rows } else { rows.div_ceil(QUERY_GROUP) };
             let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
             if let Some(a) = scored {
-                launch(
-                    device,
-                    if independent { KernelId::WhtSelectIndependent } else { KernelId::WhtSelect },
-                    &ArgPack::new(&[a]),
-                    (groups as u32, NKV as u32, 1),
-                    256,
-                    None,
-                )?;
+                let (idx_args, hybrid_top) = if a.style == 6 {
+                    (None, None)
+                } else {
+                    match device.indexer.as_ref() {
+                        Some(idx) => (idx.score_args(&stream, slot, a, indexer_xq_off), idx.hybrid_top),
+                        None => (None, None),
+                    }
+                };
+                if let Some(ia) = idx_args {
+                    let y_blocks = (a.far).div_ceil(8).clamp(1, 64);
+                    // Project and quantize q_I + w_head ONCE per query row (avoids y_blocks x redundant W_q reads!)
+                    launch(
+                        device,
+                        KernelId::IndexerProjQ,
+                        &ArgPack::new(&[ia]),
+                        (rows as u32, 1, 1),
+                        256,
+                        None,
+                    )?;
+                    if let Some(ht) = hybrid_top {
+                        // Hybrid mode: WHT per-head lexical top-K UNION Indexer semantic top-K
+                        launch(
+                            device,
+                            if independent { KernelId::WhtSelectIndependent } else { KernelId::WhtSelect },
+                            &ArgPack::new(&[a]),
+                            (groups as u32, NKV as u32, 1),
+                            256,
+                            None,
+                        )?;
+                        let mut union_a = a;
+                        union_a.top = ht.min(a.far);
+                        launch(
+                            device,
+                            if independent {
+                                KernelId::IndexerScoreIndependent
+                            } else {
+                                KernelId::IndexerScore
+                            },
+                            &ArgPack::new(&[ia]),
+                            (groups as u32, y_blocks, 1),
+                            256,
+                            None,
+                        )?;
+                        launch(
+                            device,
+                            KernelId::IndexerTopkUnion,
+                            &ArgPack::new(&[union_a]),
+                            (groups as u32, 1, 1),
+                            256,
+                            None,
+                        )?;
+                    } else {
+                        launch(
+                            device,
+                            if independent {
+                                KernelId::IndexerScoreIndependent
+                            } else {
+                                KernelId::IndexerScore
+                            },
+                            &ArgPack::new(&[ia]),
+                            (groups as u32, y_blocks, 1),
+                            256,
+                            None,
+                        )?;
+                        launch(
+                            device,
+                            KernelId::IndexerTopk,
+                            &ArgPack::new(&[a]),
+                            (groups as u32, 1, 1),
+                            256,
+                            None,
+                        )?;
+                    }
+                } else if a.style == 6 {
+                    // GTile=4 shares each uint4 K-load & 4-bit unpack across 64 prefill queries (4x less DRAM!).
+                    // Split far pages across z_splits=8 on decode so all 64 CUs stay saturated.
+                    let x_blocks = if independent { groups } else { groups.div_ceil(4) };
+                    let z_splits = if x_blocks <= 4 { 8u32 } else { 1u32 };
+                    launch(
+                        device,
+                        if independent {
+                            KernelId::WhtKExactScoreIndependent
+                        } else {
+                            KernelId::WhtKExactScore
+                        },
+                        &ArgPack::new(&[a]),
+                        (x_blocks as u32, NKV as u32, z_splits),
+                        256,
+                        None,
+                    )?;
+                    launch(
+                        device,
+                        KernelId::WhtKExactTopk,
+                        &ArgPack::new(&[a]),
+                        (groups as u32, NKV as u32, 1),
+                        256,
+                        None,
+                    )?;
+                } else {
+                    launch(
+                        device,
+                        if independent { KernelId::WhtSelectIndependent } else { KernelId::WhtSelect },
+                        &ArgPack::new(&[a]),
+                        (groups as u32, NKV as u32, 1),
+                        256,
+                        None,
+                    )?;
+                }
+                if let Some((votes, mode, min_votes)) = cross_pass {
+                    let ca = super::cache::pager::wht::CrossPassArgs {
+                        sparse: a,
+                        votes,
+                        mode,
+                        min_votes,
+                        groups: groups as u32,
+                        _pad: 0,
+                    };
+                    launch(
+                        device,
+                        KernelId::WhtCrossPass,
+                        &ArgPack::new(&[ca]),
+                        ((a.far).div_ceil(256), 1, 1),
+                        256,
+                        None,
+                    )?;
+                }
+                if let Some(oracle) = salsa_oracle.as_mut() {
+                    if rows <= 8 {
+                        if let Some((ptr, mask_words)) =
+                            oracle.upload_ready_mask(&stream, slot, a.far as usize)?
+                        {
+                            let oa = super::cache::pager::wht::OrMaskArgs {
+                                sparse: a,
+                                extra_mask: [ptr as u32, (ptr >> 32) as u32],
+                                mask_words,
+                                groups: groups as u32,
+                            };
+                            launch(
+                                device,
+                                KernelId::WhtOrMask,
+                                &ArgPack::new(&[oa]),
+                                (mask_words.div_ceil(128), NKV as u32, 1),
+                                128,
+                                None,
+                            )?;
+                        }
+                    }
+                    // Submit newest 1..4 frontier rows on BOTH decode and prefill tiles
+                    // (non-blocking latest-wins) so Salsa's incremental cache and prompt-tail
+                    // mask are already warm before decode gen=0!
+                    if rows <= 8 || a.far > 32 {
+                        oracle.submit_query_from_gpu(
+                            &stream,
+                            device.active_act(),
+                            salsa_act_start,
+                            salsa_stride,
+                            rows,
+                            salsa_q_off,
+                            salsa_sink_off,
+                            slot,
+                            a.far as usize,
+                        )?;
+                    }
+                }
             }
             if !hybrid {
                 let append = ArgPack::new(&[FoldArgs::new(
@@ -587,6 +856,9 @@ impl<'a> Step<'a> {
                     stream.synchronize()?;
                     cold.traffic.selector_readback += (words * size_of::<u32>()) as u64;
                     cold.traffic.selector_wait += wait.elapsed();
+                    if let Some(diag) = device.loop_diag.as_mut() {
+                        diag.record_sparse_union(slot, hot.start, &union);
+                    }
                     Some(union)
                 } else {
                     None
@@ -622,6 +894,26 @@ impl<'a> Step<'a> {
                 if selected.is_empty() {
                     cold.traffic.skipped_cold += hot.start as u64;
                     fold(device, 0, 0..hot.start, false)?;
+                } else if all_selected && cold.async_dma_enabled() {
+                    use super::cache::pager::wht::cold::ASYNC_FETCH_PAGES;
+                    let mut stage_slot = 0usize;
+                    for start in (0..hot.start).step_by(ASYNC_FETCH_PAGES) {
+                        let stop = (start + ASYNC_FETCH_PAGES).min(hot.start);
+                        let mut places = [None; ASYNC_FETCH_PAGES];
+                        for logical in start..stop {
+                            let Page::Backed(place) = visit.pages[logical] else {
+                                unreachable!("cold prefix")
+                            };
+                            places[logical - start] = Some(place);
+                        }
+                        let st = stage_slot % 2;
+                        stage_slot += 1;
+                        let staged = cold.fetch_batch_async(&stream, &places[..stop - start], st)?;
+                        let (ptr, guard) = staged.device_ptr(&stream);
+                        fold(device, ptr as usize, start..stop, false)?;
+                        drop(guard);
+                        cold.mark_stage_folded(&stream, st)?;
+                    }
                 } else if let Some(table_buf) =
                     cold.fetch_cached_range(&stream, hot.start, &selected)?
                 {
@@ -675,7 +967,7 @@ impl<'a> Step<'a> {
             Ok(())
         };
         if let Some(s) = &mut pool.selection {
-            s.dispatch(self.device, slot, pos, prepared, |device, args| {
+            s.dispatch(self.device, slot, pos, rows, prepared, |device, args| {
                 attend(device, Some(args))
             })?;
         } else {
@@ -815,7 +1107,14 @@ impl<'a> Step<'a> {
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let captured = if images.is_empty() && first_readout.is_none() && self.verify_live.is_none() {
+        let captured = if images.is_empty()
+            && first_readout.is_none()
+            && self.verify_live.is_none()
+            && self.indexer_tap.is_none()
+            && self.l5_tap.is_none()
+            && self.l5_inject.is_none()
+            && self.device.indexer.is_none()
+        {
             self.try_prefill_graph(positions.clone(), cancel)?
         } else {
             None
@@ -985,6 +1284,9 @@ impl<'a> Step<'a> {
                         cancel,
                     )?;
                     self.loopcd_after(visit, positions.len(), blocks, out)?;
+                    if visit.slot == crate::l5_tap::L5_SLOT {
+                        self.handle_l5_hooks(positions.clone(), out)?;
+                    }
                     self.prefill_checkpoint(cancel)?;
                     #[cfg(all(feature = "rocm", feature = "iq3"))]
                     if self.visit.is_multiple_of(4) && self.visit < N_SLOT {
@@ -998,6 +1300,17 @@ impl<'a> Step<'a> {
                     for pos in positions.clone() {
                         self.arena_index = last - pos;
                         self.layer_attention_head(visit, cur, blocks, msg)?;
+                    }
+                    if self.device.indexer.is_some() {
+                        let (arenas, arena_stride) = self.act_rows(positions.len());
+                        self.project_indexer_keys(
+                            visit.slot,
+                            positions.start,
+                            positions.len(),
+                            arenas,
+                            arena_stride,
+                            self.last_attn_xin[1],
+                        )?;
                     }
                     self.visit += 1;
                     let base = self.attention_args(positions.start, visit);
@@ -1034,6 +1347,9 @@ impl<'a> Step<'a> {
                     routed.clear();
                 }
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
+                if visit.slot == crate::l5_tap::L5_SLOT {
+                    self.handle_l5_hooks(positions.clone(), out)?;
+                }
                 Ok(out)
             })
     }
@@ -1073,15 +1389,69 @@ impl<'a> Step<'a> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
+        let first_readout = if self.draft_rows != 0 || self.indexer_tap.is_some() {
+            Some(positions.start)
+        } else {
+            first_readout
+        };
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let first_readout = if self.indexer_tap.is_some() {
+            Some(positions.start)
+        } else {
+            first_readout
+        };
         let query_start = self.final_tail_start(visit, &positions, first_readout);
         let tokens = positions.end - query_start;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let post_rows = self
             .native_final_post_rows(visit, &positions, first_readout)
             .unwrap_or(tokens);
         self.attention_projections(positions.len(), tokens, visit, xin)?;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let capturing_paged = self.paged_capture.is_some();
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let capturing_paged = false;
+        if !self.model.layers[visit.layer].swa && self.device.indexer.is_some() && !capturing_paged {
+            let (arenas, arena_stride) = self.act_rows(positions.len());
+            self.project_indexer_keys(
+                visit.slot,
+                positions.start,
+                positions.len(),
+                arenas,
+                arena_stride,
+                xin[1],
+            )?;
+        }
+        if !self.model.layers[visit.layer].swa && self.indexer_tap.is_some() {
+            self.device.load_wht()?;
+            let rows = positions.len();
+            let (arenas, arena_stride) = self.act_rows(rows);
+            let stream = self.device.stream.clone();
+            let pack_args = self
+                .indexer_tap
+                .as_deref_mut()
+                .unwrap()
+                .prepare_hk_pack(&stream, rows, arena_stride, xin[1])?;
+            self.go_in(
+                KernelId::TapPackHk,
+                &pack_args,
+                (E.div_ceil(256), rows, 1),
+                256,
+                arenas.clone(),
+                0,
+            )?;
+            if let Some(tap) = self.indexer_tap.as_deref_mut() {
+                tap.record_full_visit(
+                    self.device,
+                    self.model,
+                    self.ar,
+                    visit,
+                    positions.clone(),
+                    arenas,
+                    arena_stride,
+                    xin,
+                )?;
+            }
+        }
         self.prefill_checkpoint(cancel)?;
         let mid = self.attention_output_chunk(
             positions,
@@ -1778,6 +2148,7 @@ impl<'a> Step<'a> {
                 ar.inp
             }
         };
+        self.last_attn_xin = xin;
         Ok(xin)
     }
 
@@ -2071,6 +2442,10 @@ impl<'a> Step<'a> {
     }
 
     fn attention_and_combine(&mut self, pos: usize, visit: Visit) -> Result<()> {
+        if !self.sliding && self.device.indexer.is_some() {
+            let arenas = self.act_range();
+            self.project_indexer_keys(visit.slot, pos, 1, arenas, 0, self.last_attn_xin[1])?;
+        }
         if !self.sliding && self.pager.is_some() {
             return self.paged_attention(visit.slot, self.attention_args(pos, visit), 1, 1);
         }
@@ -2421,7 +2796,7 @@ impl<'a> Step<'a> {
         if !self.sliding && self.pager.is_some() {
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             if let Some(cap) = &mut self.paged_capture {
-                return cap.cut(visit.slot, visit.layer, self.weight, remaining);
+                return cap.cut(visit.slot, visit.layer, self.weight, remaining, self.last_attn_xin);
             }
             return self.paged_attention(
                 visit.slot,

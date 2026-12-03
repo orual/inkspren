@@ -1,8 +1,8 @@
 use super::super::{PageBacking, host_fits_page, open_disk};
 use super::Result;
 use crate::driver::{
-    Buffer, DevicePtr, DeviceRepr, HostBuffer, HostPrefix, HostRange, Stream, ValidAsZeroBits,
-    alloc_pinned,
+    Buffer, DevicePtr, DeviceRepr, Event, HostBuffer, HostPrefix, HostRange, Stream,
+    ValidAsZeroBits, alloc_pinned,
 };
 use std::{
     collections::HashMap,
@@ -44,6 +44,15 @@ pub(super) struct Backing {
     ram: PageBacking,
     file: Option<PageBacking>,
 }
+
+const KV4_FULL_PAGE_BYTES: usize = 135_168;
+const KV4_V_ONLY_PAGE_BYTES: usize = 67_584;
+const KV4_V_CODES_BYTE_OFF: u64 = 65_536;
+const KV4_V_CODES_WORDS: usize = 32_768;
+const KV4_V_SCALES_BYTE_OFF: u64 = 133_120;
+const KV4_V_SCALES_WORDS: usize = 1_024;
+const KV4_V_ONLY_WORDS: usize = KV4_V_CODES_WORDS + KV4_V_SCALES_WORDS;
+const V_ONLY_PTR_TAG: u64 = 1;
 
 impl Backing {
     pub(super) fn new(
@@ -116,9 +125,30 @@ impl Backing {
         }
         Ok(())
     }
+
+    /// Read only the V-plane (codes + scales) of a full KV4 page into a 67,584-byte
+    /// V-only buffer (`[V_codes (32768 u16), V_scales (1024 u16)]`).
+    fn read_v_only_kv4(&self, place: Location, dest: &mut [u16]) -> Result<()> {
+        debug_assert_eq!(self.page_bytes, KV4_FULL_PAGE_BYTES);
+        assert_eq!(dest.len(), KV4_V_ONLY_WORDS);
+        let (v_codes, v_scales) = dest.split_at_mut(KV4_V_CODES_WORDS);
+        match place {
+            Location::Ram(offset) => {
+                self.ram.read(offset + KV4_V_CODES_BYTE_OFF, v_codes)?;
+                self.ram.read(offset + KV4_V_SCALES_BYTE_OFF, v_scales)?;
+            }
+            Location::File(offset) => {
+                let file = self.file.as_ref().expect("committed private file");
+                file.read(offset + KV4_V_CODES_BYTE_OFF, v_codes)?;
+                file.read(offset + KV4_V_SCALES_BYTE_OFF, v_scales)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) const FETCH_PAGES: usize = 32;
+pub(crate) const ASYNC_FETCH_PAGES: usize = 128;
 
 struct Stage {
     host: HostBuffer<u16>,
@@ -139,17 +169,23 @@ fn pinned<T: ValidAsZeroBits + DeviceRepr>(
 
 impl Stage {
     fn new(stream: &Arc<Stream>, page_words: usize) -> Result<Self> {
-        let words = FETCH_PAGES * page_words;
+        Self::new_with_pages(stream, page_words, FETCH_PAGES)
+    }
+
+    fn new_with_pages(stream: &Arc<Stream>, page_words: usize, batch_pages: usize) -> Result<Self> {
+        let words = batch_pages * page_words;
         Ok(Self {
             host: pinned(stream, words)?,
             payload: stream.alloc_zeros(words)?,
-            host_table: pinned(stream, FETCH_PAGES)?,
-            table: stream.alloc_zeros(FETCH_PAGES)?,
+            host_table: pinned(stream, batch_pages)?,
+            table: stream.alloc_zeros(batch_pages)?,
         })
     }
 }
 
-const COLD_CACHE_TIERS: &[usize] = &[2048, 1536, 1024, 768, 512, 256, 128, 64];
+const COLD_CACHE_TIERS: &[usize] = &[
+    32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256, 128, 64,
+];
 
 struct ColdCache {
     pool: Buffer<u16>,
@@ -214,6 +250,11 @@ impl ColdCache {
 
 pub(crate) struct Cold {
     stages: Option<[Stage; 2]>,
+    async_stages: Option<[Stage; 2]>,
+    dma_stream: Option<Arc<Stream>>,
+    fold_done: [Option<Event>; 2],
+    async_dma: bool,
+    v_only: bool,
     cache: Option<ColdCache>,
     cache_reserve_pages: usize,
     backing: Backing,
@@ -221,14 +262,49 @@ pub(crate) struct Cold {
 }
 
 impl Cold {
-    pub(super) fn new(backing: Backing) -> Self {
+    pub(super) fn new(backing: Backing, async_dma: bool) -> Self {
+        if async_dma {
+            eprintln!(
+                "[wht] async dual-stream DMA enabled (batch={} pages, bypasses ColdCache on dense full-kv4)",
+                ASYNC_FETCH_PAGES
+            );
+        }
         Self {
             stages: None,
+            async_stages: None,
+            dma_stream: None,
+            fold_done: [None, None],
+            async_dma,
+            v_only: false,
             cache: None,
             cache_reserve_pages: 0,
             backing,
             traffic: Traffic::default(),
         }
+    }
+
+    pub(super) fn enable_v_only(&mut self, double_default_reserve: bool) {
+        if self.stages.is_some() || self.backing.page_bytes != KV4_FULL_PAGE_BYTES {
+            return;
+        }
+        if !self.v_only {
+            self.v_only = true;
+            if double_default_reserve {
+                self.cache_reserve_pages = (self.cache_reserve_pages * 2).min(32768);
+            }
+        }
+    }
+
+    fn cache_page_bytes(&self) -> usize {
+        if self.v_only {
+            KV4_V_ONLY_PAGE_BYTES
+        } else {
+            self.backing.page_bytes
+        }
+    }
+
+    pub(crate) fn async_dma_enabled(&self) -> bool {
+        self.async_dma
     }
 
     pub(super) fn with_cache_reserve(mut self, pages: usize) -> Self {
@@ -262,7 +338,7 @@ impl Cold {
 
     pub(crate) fn cache_reserve_bytes(&self) -> usize {
         if self.stages.is_none() {
-            self.cache_reserve_pages * self.backing.page_bytes
+            self.cache_reserve_pages * self.cache_page_bytes()
         } else {
             0
         }
@@ -278,7 +354,7 @@ impl Cold {
             return 0;
         }
         let max_pages = (resident_pages * 3 / 2).min(self.cache_reserve_pages);
-        let page_bytes = self.backing.page_bytes;
+        let page_bytes = self.cache_page_bytes();
         COLD_CACHE_TIERS
             .iter()
             .copied()
@@ -294,7 +370,7 @@ impl Cold {
         let [cdev, chost] = self
             .cache
             .as_ref()
-            .map_or([0, 0], |c| c.bytes(self.backing.page_bytes));
+            .map_or([0, 0], |c| c.bytes(self.cache_page_bytes()));
         [staged + cdev, staged + chost]
     }
 
@@ -318,16 +394,19 @@ impl Cold {
             Stage::new(stream, page_words)?,
         ]);
         if self.cache_reserve_pages > 0 {
+            let cache_page_bytes = self.cache_page_bytes();
+            let cache_page_words = cache_page_bytes / size_of::<u16>();
             for &cap in COLD_CACHE_TIERS {
                 if cap > self.cache_reserve_pages {
                     continue;
                 }
-                let cache_bytes = cap * self.backing.page_bytes + 2 * 256 * size_of::<u64>();
+                let cache_bytes = cap * cache_page_bytes + 2 * 256 * size_of::<u64>();
                 if admit_stages(stage_bytes + cache_bytes).is_ok() {
-                    if let Ok(cache) = ColdCache::new(stream, cap, page_words) {
+                    if let Ok(cache) = ColdCache::new(stream, cap, cache_page_words) {
                         eprintln!(
-                            "[wht] cold cache allocated: {} pages ({:.1} MiB)",
+                            "[wht] cold cache allocated: {} pages{} ({:.1} MiB)",
                             cap,
+                            if self.v_only { " (V-only)" } else { "" },
                             cache_bytes as f64 / (1024.0 * 1024.0)
                         );
                         self.cache = Some(cache);
@@ -365,6 +444,7 @@ impl Cold {
         stream: &Arc<Stream>,
         page: &Buffer<u16>,
         admit_stages: impl FnMut(usize) -> Result<()>,
+        mut on_payload: impl FnMut(&[u16]),
     ) -> Result<Location> {
         self.backing.reserve()?;
         self.ensure_stages(stream, admit_stages)?;
@@ -377,6 +457,7 @@ impl Cold {
         let payload = &host.as_slice()?[..words];
         self.traffic.spill_copy_wait += started.elapsed();
         self.traffic.d2h += n as u64;
+        on_payload(payload);
         let place = self.backing.append(payload)?;
         if matches!(place, Location::File(_)) {
             self.traffic.disk_written += n as u64;
@@ -453,7 +534,8 @@ impl Cold {
             }
         }
 
-        let n = self.backing.page_bytes;
+        let v_only = self.v_only;
+        let n = if v_only { KV4_V_ONLY_PAGE_BYTES } else { self.backing.page_bytes };
         let page_words = n / size_of::<u16>();
 
         // Pass 3: stage and DMA ONLY missed pages into their assigned GPU cache slots.
@@ -468,7 +550,11 @@ impl Cold {
                 self.traffic.pinned_reuse_wait += started.elapsed();
                 for (i, &(loc, _)) in chunk.iter().enumerate() {
                     let dst = &mut words[i * page_words..(i + 1) * page_words];
-                    self.backing.read(loc, dst)?;
+                    if v_only {
+                        self.backing.read_v_only_kv4(loc, dst)?;
+                    } else {
+                        self.backing.read(loc, dst)?;
+                    }
                     match loc {
                         Location::Ram(_) => self.traffic.ram_read += n as u64,
                         Location::File(_) => self.traffic.disk_read += n as u64,
@@ -498,13 +584,14 @@ impl Cold {
         let tslot = cache.table_stage % 2;
         cache.table_stage += 1;
         let pool_base = cache.pool_base;
+        let ptr_tag = if v_only { V_ONLY_PTR_TAG } else { 0 };
         let started = Instant::now();
         let pointers = cache.table_host[tslot].as_mut_slice()?;
         self.traffic.pinned_reuse_wait += started.elapsed();
         pointers[..range_len].fill(0);
         for &(logical, loc) in selected {
             let slot = cache.index[&loc];
-            pointers[logical] = pool_base + (slot * n) as u64;
+            pointers[logical] = (pool_base + (slot * n) as u64) | ptr_tag;
         }
         stream.memcpy_htod(
             &HostPrefix(&mut cache.table_host[tslot], range_len),
@@ -552,6 +639,71 @@ impl Cold {
         self.traffic.table_h2d += (places.len() * size_of::<u64>()) as u64;
         self.traffic.table_uploads += 1;
         Ok(&io.table)
+    }
+
+    /// Double-buffered dual-stream async DMA fetch (`INK_COLD_ASYNC_DMA=1`).
+    /// Overlaps CPU staging + PCIe H2D copy on a dedicated `dma_stream` with GPU
+    /// `WhtFoldPagesKv4` executing on `compute_stream` for the opposite stage.
+    pub(crate) fn fetch_batch_async(
+        &mut self,
+        compute_stream: &Arc<Stream>,
+        places: &[Option<Location>],
+        stage: usize,
+    ) -> Result<&Buffer<u64>> {
+        assert!(!places.is_empty() && places.len() <= ASYNC_FETCH_PAGES);
+        let n = self.backing.page_bytes;
+        let page_words = n / size_of::<u16>();
+        if self.dma_stream.is_none() {
+            self.dma_stream = Some(compute_stream.context().new_stream()?);
+        }
+        if self.async_stages.is_none() {
+            let dma = self.dma_stream.as_ref().unwrap();
+            self.async_stages = Some([
+                Stage::new_with_pages(dma, page_words, ASYNC_FETCH_PAGES)?,
+                Stage::new_with_pages(dma, page_words, ASYNC_FETCH_PAGES)?,
+            ]);
+        }
+        if let Some(ev) = self.fold_done[stage].take() {
+            let started = Instant::now();
+            ev.synchronize()?;
+            self.traffic.pinned_reuse_wait += started.elapsed();
+        }
+        let dma = self.dma_stream.as_ref().unwrap();
+        let io = &mut self.async_stages.as_mut().unwrap()[stage];
+        let (base, access) = io.payload.device_ptr(dma);
+        drop(access);
+        let pointers = io.host_table.as_mut_slice()?;
+        let words = io.host.as_mut_slice()?;
+        let count = fill_batch(places, pointers, words, base as u64, n, |place, dest| {
+            self.backing.read(place, dest)?;
+            match place {
+                Location::Ram(_) => self.traffic.ram_read += n as u64,
+                Location::File(_) => self.traffic.disk_read += n as u64,
+            }
+            Ok(())
+        })?;
+        self.traffic.skipped_cold += (places.len() - count) as u64;
+        if count != 0 {
+            let total_words = count * page_words;
+            dma.memcpy_htod(&HostPrefix(&mut io.host, total_words), &mut io.payload)?;
+            self.traffic.h2d += (count * n) as u64;
+            self.traffic.h2d_calls += 1;
+        }
+        dma.memcpy_htod(&HostPrefix(&mut io.host_table, places.len()), &mut io.table)?;
+        self.traffic.table_h2d += (places.len() * size_of::<u64>()) as u64;
+        self.traffic.table_uploads += 1;
+        let dma_done = dma.record_event(None)?;
+        compute_stream.wait(&dma_done)?;
+        Ok(&io.table)
+    }
+
+    pub(crate) fn mark_stage_folded(
+        &mut self,
+        compute_stream: &Arc<Stream>,
+        stage: usize,
+    ) -> Result<()> {
+        self.fold_done[stage] = Some(compute_stream.record_event(None)?);
+        Ok(())
     }
 }
 

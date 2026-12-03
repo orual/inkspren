@@ -13,17 +13,61 @@ mod draft_build;
 const KERNELS: &[(&str, &str, &[&str])] = &[
     ("state", "state", &[]),
     ("prefill_graph_state", "state", &["-DINK_PREFILL_GRAPH"]),
-    ("prefill_graph_attention", "attention", &["-DINK_PREFILL_GRAPH"]),
-    ("prefill_graph_combine", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_BATCH_COMBINE_ONLY"]),
-    ("prefill_graph_full", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_FULL_ATTN_ONLY"]),
-    ("prefill_graph_swa", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_SWA_ATTN_ONLY"]),
-    ("prefill_graph_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH"]),
-    ("prefill_graph_swa_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_SWA_TENSOR"]),
-    ("kv8_prefill_graph_attention", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8"]),
-    ("kv8_prefill_graph_full", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_FULL_ATTN_ONLY"]),
-    ("kv8_prefill_graph_swa", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_SWA_ATTN_ONLY"]),
-    ("kv8_prefill_graph_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8"]),
-    ("kv8_prefill_graph_swa_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_SWA_TENSOR"]),
+    (
+        "prefill_graph_attention",
+        "attention",
+        &["-DINK_PREFILL_GRAPH"],
+    ),
+    (
+        "prefill_graph_combine",
+        "attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_BATCH_COMBINE_ONLY"],
+    ),
+    (
+        "prefill_graph_full",
+        "attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_FULL_ATTN_ONLY"],
+    ),
+    (
+        "prefill_graph_swa",
+        "attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_SWA_ATTN_ONLY"],
+    ),
+    (
+        "prefill_graph_tensor",
+        "tensor_attention",
+        &["-DINK_PREFILL_GRAPH"],
+    ),
+    (
+        "prefill_graph_swa_tensor",
+        "tensor_attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_SWA_TENSOR"],
+    ),
+    (
+        "kv8_prefill_graph_attention",
+        "attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_KV8"],
+    ),
+    (
+        "kv8_prefill_graph_full",
+        "attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_FULL_ATTN_ONLY"],
+    ),
+    (
+        "kv8_prefill_graph_swa",
+        "attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_SWA_ATTN_ONLY"],
+    ),
+    (
+        "kv8_prefill_graph_tensor",
+        "tensor_attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_KV8"],
+    ),
+    (
+        "kv8_prefill_graph_swa_tensor",
+        "tensor_attention",
+        &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_SWA_TENSOR"],
+    ),
     ("multistream", "multistream", &[]),
     ("typed_policy", "typed_policy", &[]),
     ("matvec", "matvec", &[]),
@@ -124,7 +168,7 @@ fn cuda_gencode_args(nvcc: &OsString) -> Vec<String> {
     args
 }
 
-const SUPPORTED_ROCM_ARCHS: &[&str] = &["gfx1201", "gfx1151"];
+const SUPPORTED_ROCM_ARCHS: &[&str] = &["gfx1200", "gfx1201", "gfx1151"];
 
 fn rocm_archs() -> Vec<String> {
     let raw = env::var("INK_ROCM_ARCH").unwrap_or_else(|_| "gfx1201".to_owned());

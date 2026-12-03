@@ -10,7 +10,12 @@ pub mod error;
 #[cfg(feature = "iq3")]
 mod experts;
 pub mod implant;
+mod indexer;
+mod indexer_tap;
+mod l5_tap;
+mod loop_diag;
 mod model;
+mod salsa_oracle;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
 mod schedule;
@@ -26,6 +31,15 @@ pub use inkspren_core::{GpuProfile as Profile, Kv4Selection, Scheduling};
 #[cfg(all(feature = "serve", feature = "rocm", feature = "iq3"))]
 pub use chat::fork as local_fork;
 pub use implant::policy_head;
+
+fn wht_sparse_top(sparse: &inkspren_core::runtime::SparseOptions) -> usize {
+    const MAX_TOP: usize = 128;
+    let clamped = sparse.wht_top.clamp(1, MAX_TOP);
+    if clamped != 24 {
+        eprintln!("[inkspren] WHT sparse top={clamped} pages ({} tokens)", clamped * 128);
+    }
+    clamped
+}
 
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 pub mod bench_api {
@@ -347,6 +361,31 @@ impl Engine {
         placement: reload::Placement<'_>,
         encoding: cache::Encoding,
     ) -> Result<Self> {
+        Self::load_encoded_with_sparse(
+            path,
+            context_cap,
+            ordinal,
+            kind,
+            guidance,
+            profile,
+            placement,
+            encoding,
+            &inkspren_core::runtime::SparseOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_encoded_with_sparse(
+        path: &str,
+        context_cap: impl Into<Option<usize>>,
+        ordinal: usize,
+        kind: SessionKind,
+        guidance: Guidance,
+        profile: Profile,
+        placement: reload::Placement<'_>,
+        encoding: cache::Encoding,
+        sparse: &inkspren_core::runtime::SparseOptions,
+    ) -> Result<Self> {
         let started = Instant::now();
         let context_cap = validate_context_cap(context_cap.into())?;
         let model = RuntimeModel::load_runtime(path)?;
@@ -365,7 +404,7 @@ impl Engine {
             arena
         };
         let cache = Geometry::new(&model, encoding);
-        let device = Device::new(
+        let device = Device::new_with_sparse(
             &model,
             ordinal,
             arena,
@@ -376,6 +415,7 @@ impl Engine {
                 + Self::pager_workspace(prefill_width, encoding),
             prefill,
             placement,
+            sparse,
         )?;
         device.stream.synchronize()?;
         eprintln!(
@@ -512,11 +552,20 @@ impl Engine {
         self.device.check_live_packed_growth(0, 0, overhead)?;
         let mut pager = cache::pager::Pager::new(&self.device, 0, self.position_limit(),
             self.prefill_width, encoding, full, self.pager_policy.page_device_cap)?;
-        let mut pool = Pool::new(Mode::Kv4, self.position_limit(), visits.clone().count(),
-                                 self.pager_policy.page_device_cap)?;
+        let mut pool = Pool::new(
+            Mode::Kv4,
+            self.position_limit(),
+            visits.clone().count(),
+            self.pager_policy.page_device_cap,
+            &self.device.sparse,
+        )?;
         #[cfg(test)]
         pool.restrict_backing(self.pager_policy.migration_ram_cap, self.pager_policy.migration_file_cap);
-        pool.selection = Some(Selection::new(&self.device, Some(24), self.position_limit(), &[])?);
+        let wht_top = wht_sparse_top(&self.device.sparse);
+        pool.set_selection(
+            Selection::new(&self.device, Some(wht_top), self.position_limit(), &[])?,
+            &self.device.sparse,
+        );
         let overhead = pager.allocated_workspace().0;
         pool.enable_recent(&self.device, overhead + pool.allocation())?;
         for slot in visits {
@@ -575,14 +624,19 @@ impl Engine {
                 self.position_limit(),
                 (0..N_SLOT).filter(|&slot| self.cache.is_full(slot)).count(),
                 self.pager_policy.page_device_cap,
+                &self.device.sparse,
             )?;
             if selection == Kv4Selection::Sparse {
-                pool.selection = Some(Selection::new(
-                    &self.device,
-                    Some(24),
-                    self.position_limit(),
-                    &[],
-                )?);
+                let wht_top = wht_sparse_top(&self.device.sparse);
+                pool.set_selection(
+                    Selection::new(
+                        &self.device,
+                        Some(wht_top),
+                        self.position_limit(),
+                        &[],
+                    )?,
+                    &self.device.sparse,
+                );
             }
             pager.wht = Some(pool);
             return Ok(pager);
@@ -957,8 +1011,20 @@ impl Engine {
             }
         };
         let mut live = headroom(&self.device)?;
+        let wide_cap = self
+            .device
+            .sparse
+            .max_wide_width
+            .filter(|&w| w >= 256)
+            .unwrap_or_else(|| {
+                if self.pager.as_ref().and_then(|p| p.wht.as_ref()).and_then(|w| w.selection.as_ref()).is_some_and(|s| s.style_id() == 6) {
+                    1536
+                } else {
+                    prefill::MAX_IQ3_WIDE
+                }
+            });
         let new_ids = if iq3 {
-            new_ids.min(prefill::MAX_IQ3_WIDE)
+            new_ids.min(wide_cap.min(prefill::MAX_IQ3_WIDE))
         } else {
             new_ids
         };
@@ -1134,26 +1200,40 @@ impl Engine {
         let mut cursor = pos;
         #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let cursor = pos;
+        let mut indexer_tap = if pos == 0 {
+            indexer_tap::IndexerTap::from_options(end, &self.device.sparse)
+        } else {
+            None
+        };
+        let mut l5_tap = if pos == 0 {
+            l5_tap::L5Tap::from_env(end)
+        } else {
+            None
+        };
+        let l5_inject = l5_tap::L5Inject::from_env()?;
+        let has_l5_hook = l5_tap.is_some() || l5_inject.is_some();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        match self.try_prefill_wavefront(
-            pos,
-            tokens,
-            arena,
-            step_width,
-            emit_last,
-            readout.is_some(),
-            images,
-            checkpoint,
-        ) {
-            Err(error) if error.is_cancelled() => return Ok(false),
-            Err(error) => return Err(error),
-            Ok(Some(consumed)) => {
-                cursor += consumed;
-                if cursor == end {
-                    return Ok(true);
+        if indexer_tap.is_none() && !has_l5_hook && self.device.indexer.is_none() {
+            match self.try_prefill_wavefront(
+                pos,
+                tokens,
+                arena,
+                step_width,
+                emit_last,
+                readout.is_some(),
+                images,
+                checkpoint,
+            ) {
+                Err(error) if error.is_cancelled() => return Ok(false),
+                Err(error) => return Err(error),
+                Ok(Some(consumed)) => {
+                    cursor += consumed;
+                    if cursor == end {
+                        return Ok(true);
+                    }
                 }
+                Ok(None) => {}
             }
-            Ok(None) => {}
         }
         for start in (cursor..end).step_by(step_width) {
             if cancelled.is_some_and(|check| check()) {
@@ -1165,9 +1245,13 @@ impl Engine {
             // A media row's residual replaces the embedding stage's write, so its chunk
             // runs the ordinary multi-row path where that write can be placed.
             let media = images.iter().any(|rows| rows.covers(start, stop));
-            let single = match ids {
-                [id] if !media => Some(*id),
-                _ => None,
+            let single = if indexer_tap.is_some() || has_l5_hook {
+                None
+            } else {
+                match ids {
+                    [id] if !media => Some(*id),
+                    _ => None,
+                }
             };
             if let Some(id) = single {
                 let readout = readout.as_mut().filter(|r| start >= r.first);
@@ -1190,6 +1274,9 @@ impl Engine {
                     self.prefill,
                 );
                 step.use_pager(self.pager.as_mut());
+                step.use_indexer_tap(indexer_tap.as_mut());
+                step.use_l5_tap(l5_tap.as_mut());
+                step.use_l5_inject(l5_inject.as_ref());
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if tapped {
                     step.enable_draft_taps(ids.len());
@@ -1210,6 +1297,16 @@ impl Engine {
                     return Ok(false);
                 }
                 self.device.publish_draft(start, ids)?;
+            }
+        }
+        if let Some(tap) = l5_tap {
+            tap.finish_and_write()?;
+        }
+        if let Some(tap) = indexer_tap {
+            if self.pager.is_none() {
+                tap.finish_and_write(&self.device, &self.model, &self.cache)?;
+            } else {
+                eprintln!("[indexer-tap] skipped: prompt spilled to paged/sparse KV");
             }
         }
         Ok(true)
@@ -1450,10 +1547,44 @@ impl Session<'_> {
         let tapped = self.engine.device.draft_capacity().is_some();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.engine.device.check_draft_frontier(self.pos)?;
+        if let Some(diag) = self.engine.device.loop_diag.as_mut() {
+            diag.begin_step(self.pos, self.stats.gen_tokens);
+        }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.engine.step_with_taps(self.pos, token, true, greedy, true, tapped)?;
         #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         self.engine.step_inner(self.pos, token, true, greedy, true)?;
+        if self.engine.device.loop_diag.as_ref().is_some_and(|d| d.is_active()) {
+            let ar = self.engine.arena;
+            let fout_off = ar.rows(0..1).start + ar.fout as usize;
+            let logits_off = ar.logits as usize;
+            let n_vocab = self.engine.model.n_vocab;
+            let softcap = self.engine.model.softcap;
+            let eos = self.eos;
+            if let Some(mut diag) = self.engine.device.loop_diag.take() {
+                let res = diag.finish_step(
+                    &self.engine.device.stream,
+                    self.engine.device.active_act(),
+                    fout_off,
+                    logits_off,
+                    n_vocab,
+                    softcap,
+                    eos,
+                );
+                self.engine.device.loop_diag = Some(diag);
+                if let Some((entropy, margin, max_cos_hist, far_pages)) = res? {
+                    if let Some(sel) = self
+                        .engine
+                        .pager
+                        .as_mut()
+                        .and_then(|p| p.wht.as_mut())
+                        .and_then(|w| w.selection.as_mut())
+                    {
+                        sel.update_adaptive_top(entropy, margin, max_cos_hist, far_pages);
+                    }
+                }
+            }
+        }
         self.pos += 1;
         self.pending = Some(self.choose(sampler)?);
         #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -1985,15 +2116,19 @@ impl Engine {
                 self.position_limit(),
                 full_count,
                 self.pager_policy.page_device_cap,
+                &self.device.sparse,
             )?;
             if wht_snap.has_selection {
                 let top = (wht_snap.top != 0).then_some(wht_snap.top);
-                pool.selection = Some(Selection::new(
-                    &self.device,
-                    top,
-                    self.position_limit(),
-                    &[],
-                )?);
+                pool.set_selection(
+                    Selection::new(
+                        &self.device,
+                        top,
+                        self.position_limit(),
+                        &[],
+                    )?,
+                    &self.device.sparse,
+                );
             }
             let overhead = pager.allocated_workspace().0;
             #[cfg(feature = "rocm")]
@@ -2066,7 +2201,7 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    let mut engine = Engine::load_encoded(
+    let mut engine = Engine::load_encoded_with_sparse(
         &options.model,
         options.ctx,
         device,
@@ -2075,6 +2210,7 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
         profile,
         reload::Placement::Untracked,
         encoding,
+        &options.sparse,
     )?;
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
     let tk = Tokenizer::load(&engine.model.g);
@@ -2236,7 +2372,7 @@ fn ordinary_chat(
     loop {
         // Options are fixed for the lifetime of the loop. The model file and PCI
         // device are reidentified by the loader, not inferred from the ordinal.
-        let mut engine = Engine::load_encoded(
+        let mut engine = Engine::load_encoded_with_sparse(
             &options.model,
             options.ctx,
             ordinal,
@@ -2245,6 +2381,7 @@ fn ordinary_chat(
             profile,
             reload::Placement::Chat(previous.as_ref()),
             encoding,
+            &options.sparse,
         )?;
         if previous.take().is_some() {
             eprintln!("[model reloaded; context cleared]");

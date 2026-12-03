@@ -14,6 +14,7 @@ pub(crate) struct PagedCut {
     pub layer: usize,
     pub weight: usize,
     pub remaining: usize,
+    pub xin: [u32; 3],
 }
 
 #[cfg(all(feature = "rocm", feature = "iq3"))]

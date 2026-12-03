@@ -248,15 +248,19 @@ impl Engine {
                 self.position_limit(),
                 full_count,
                 self.pager_policy.page_device_cap,
+                &self.device.sparse,
             )?;
             if wht_snap.has_selection {
                 let top = (wht_snap.top != 0).then_some(wht_snap.top);
-                pool.selection = Some(Selection::new(
-                    &self.device,
-                    top,
-                    self.position_limit(),
-                    &[],
-                )?);
+                pool.set_selection(
+                    Selection::new(
+                        &self.device,
+                        top,
+                        self.position_limit(),
+                        &[],
+                    )?,
+                    &self.device.sparse,
+                );
             }
             let overhead = pager.allocated_workspace().0;
             if wht_snap.has_recent {

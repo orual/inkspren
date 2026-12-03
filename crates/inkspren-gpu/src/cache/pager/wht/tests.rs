@@ -260,6 +260,7 @@ fn args(pos: usize, rows: usize) -> WhtArgs {
         valid_rows: 0,
         first_row: 0,
         row_count: 0,
+        dc_mean: [0, 0],
     }
 }
 
@@ -328,6 +329,7 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         far: FAR as u32,
         top: TOP as u32,
         words: words as u32,
+        use_centroids: 1,
     };
     // Append across every page boundary, including a final 1+2 tail crossing.
     let mut pos = 0;
@@ -389,15 +391,18 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
     }
     assert_eq!(far_pages(POS), FAR);
     let dir = tempfile::tempdir()?;
-    let mut cold = cold::Cold::new(cold::Backing::new(
-        PAGE_BYTES,
-        PAGE_BYTES as u64,
-        ((FAR - 1) * PAGE_BYTES) as u64,
-        Some(dir.path().to_owned()),
-    ));
+    let mut cold = cold::Cold::new(
+        cold::Backing::new(
+            PAGE_BYTES,
+            PAGE_BYTES as u64,
+            ((FAR - 1) * PAGE_BYTES) as u64,
+            Some(dir.path().to_owned()),
+        ),
+        false,
+    );
     let places: Vec<_> = page_buffers
         .drain(..FAR)
-        .map(|page| cold.spill(&stream, &page, |_| Ok(())))
+        .map(|page| cold.spill(&stream, &page, |_| Ok(()), |_| {}))
         .collect::<Result<_>>()?;
     assert_eq!(
         cold.bytes(),
@@ -536,12 +541,15 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
     }
     // Verify GPU-resident ColdCache single-pass fold matches reference and hits 100% on reuse.
     let dir_cached = tempfile::tempdir()?;
-    let mut cached_cold = cold::Cold::new(cold::Backing::new(
-        PAGE_BYTES,
-        (FAR * PAGE_BYTES) as u64,
-        (FAR * PAGE_BYTES) as u64,
-        Some(dir_cached.path().to_owned()),
-    ))
+    let mut cached_cold = cold::Cold::new(
+        cold::Backing::new(
+            PAGE_BYTES,
+            (FAR * PAGE_BYTES) as u64,
+            (FAR * PAGE_BYTES) as u64,
+            Some(dir_cached.path().to_owned()),
+        ),
+        false,
+    )
     .with_cache_reserve(64);
     let cached_places: Vec<_> = (0..FAR)
         .map(|i| {

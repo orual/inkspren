@@ -1,4 +1,6 @@
 /target/
+/target_indexer/
+/tools/indexer_distill/checkpoints/
 /build/
 /models/
 /experiments/
@@ -15,3 +17,4 @@ __pycache__/
 .lavish/
 benchmarks/harness/.env
 benchmarks/harness/*.env
+/tools/indexer_distill/checkpoints/

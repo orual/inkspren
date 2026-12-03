@@ -45,7 +45,11 @@ pub(super) fn prefill(
     let (_, width) = engine
         .device
         .prefill_geometry(engine.arena, engine.prefill_width);
-    let rows = next_prompt_rows(session.pos, full.len(), capture_at, width);
+    let rows = if engine.device.sparse.indexer_tap_dir.is_some() {
+        session.pos..full.len()
+    } else {
+        next_prompt_rows(session.pos, full.len(), capture_at, width)
+    };
     let end = rows.end;
     let emit = end == full.len();
     let result = if images.is_empty() {

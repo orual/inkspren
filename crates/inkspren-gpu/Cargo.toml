@@ -26,8 +26,10 @@ facet = { version = "0.46", features = ["smol_str"] }
 facet-error = "0.46"
 libc = "0.2"
 memchr = "2"
+rayon = "1"
 ring = "0.17"
 rustc-hash = "2"
+salsa = "0.28"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 smallvec = "1"
 smol_str = { version = "0.3", features = ["serde"] }

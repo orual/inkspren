@@ -115,6 +115,8 @@ kernels! {
 
     // `wht_attention.module`
     WhtQuery => "k_wht_query",
+    WhtComputeDcMean => "k_wht_compute_dc_mean",
+    WhtComputeDcMeanArena => "k_wht_compute_dc_mean_arena",
     WhtImportPage => "k_wht_import_page",
     WhtImportSummary => "k_wht_import_summary",
     WhtRecentSave => "k_wht_recent_save",
@@ -129,6 +131,18 @@ kernels! {
     WhtSealChunk => "k_wht_seal_chunk",
     WhtSelect => "k_wht_select",
     WhtSelectIndependent => "k_wht_select_independent",
+    WhtKExactScore => "k_wht_kexact_score",
+    WhtKExactScoreIndependent => "k_wht_kexact_score_independent",
+    WhtKExactTopk => "k_wht_kexact_topk",
+    IndexerProjK => "k_indexer_proj_k",
+    IndexerProjQ => "k_indexer_proj_q",
+    IndexerScore => "k_indexer_score",
+    IndexerScoreIndependent => "k_indexer_score_independent",
+    IndexerTopk => "k_indexer_topk",
+    IndexerTopkUnion => "k_indexer_topk_union",
+    TapPackHk => "k_tap_pack_hk_f16",
+    WhtCrossPass => "k_wht_cross_pass",
+    WhtOrMask => "k_wht_or_mask",
 
     // Paged attention, FP16 and KV8
     PagedKvPrepare => "k_paged_kv_prepare",

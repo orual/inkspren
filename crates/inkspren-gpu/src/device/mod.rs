@@ -462,6 +462,7 @@ fn load_iq3(
     prefill: PrefillPolicy,
     mode: Iq3Mode,
     #[cfg(all(feature = "rocm", feature = "iq3"))] api: Option<BridgeApi>,
+    sparse: &inkspren_core::runtime::SparseOptions,
     headroom: impl FnOnce() -> Result<usize>,
 ) -> Result<WeightStorage> {
     let width = prefill.width();
@@ -480,10 +481,17 @@ fn load_iq3(
         },
     });
     let mut placement = match backend.as_ref() {
-        Iq3Backend::Native(native) => super::expert_spill::Placement::plan(
-            model,
-            headroom()?.saturating_sub(native.future_workspace_bytes()),
-        )?,
+        Iq3Backend::Native(native) => {
+            let mut budget = headroom()?.saturating_sub(native.future_workspace_bytes());
+            if let Some(mib) = sparse.weight_budget_mib.filter(|&m| m > 0) {
+                let cap = mib.saturating_mul(1024 * 1024);
+                if cap < budget {
+                    eprintln!("[inkspren] weight_budget_mib={mib} capping resident weights to {cap} B (headroom was {budget} B)");
+                    budget = cap;
+                }
+            }
+            super::expert_spill::Placement::plan(model, budget)?
+        }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         _ => None,
     };
@@ -513,7 +521,14 @@ fn load_iq3(
     }
     let spill = placement
         .take()
-        .map(|layout| super::expert_spill::Spill::new(stream, layout))
+        .map(|layout| {
+            super::expert_spill::Spill::new(
+                stream,
+                layout,
+                sparse.expert_hot_slots,
+                sparse.expert_prefetch,
+            )
+        })
         .transpose()?
         .map(Box::new);
     let quant = if model.uses_mixed_iq() { "IQ2" } else { "IQ3" };
@@ -599,6 +614,9 @@ pub(super) struct Device {
     pb: Buffer<u8>,
     pub act: Buffer<f32>,
     pub(super) policy_head: Option<Box<super::policy_head::Head>>,
+    pub(crate) sparse: inkspren_core::runtime::SparseOptions,
+    pub(crate) indexer: Option<crate::indexer::LightningIndexer>,
+    pub(crate) loop_diag: Option<crate::loop_diag::LoopDiag>,
     #[cfg(feature = "q4")]
     q4_integer: Option<Q4Integer>,
     #[cfg(all(feature = "cuda", feature = "q4"))]
@@ -788,6 +806,33 @@ impl Device {
         prefill: PrefillPolicy,
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
+        Self::new_with_sparse(
+            model,
+            ordinal,
+            arena,
+            cs,
+            kv,
+            encoding,
+            kv_workspace_bytes,
+            prefill,
+            placement,
+            &inkspren_core::runtime::SparseOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_sparse(
+        model: &RuntimeModel,
+        ordinal: usize,
+        arena: Arena,
+        cs: usize,
+        kv: [usize; 2],
+        encoding: Encoding,
+        kv_workspace_bytes: usize,
+        prefill: PrefillPolicy,
+        placement: reload::Placement<'_>,
+        sparse: &inkspren_core::runtime::SparseOptions,
+    ) -> Result<Self> {
         #[cfg(feature = "iq3")]
         let iq3_mode = if model.uses_packed_iq() {
             Iq3Mode::parse(std::env::var_os("INK_IQ3_EXPERTS").as_deref())?
@@ -958,6 +1003,7 @@ impl Device {
                         iq3_mode,
                         #[cfg(all(feature = "rocm", feature = "iq3"))]
                         iq3_api,
+                        sparse,
                         headroom,
                     )?,
                 )
@@ -983,6 +1029,9 @@ impl Device {
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
                 policy_head: None,
+                sparse: sparse.clone(),
+                indexer: crate::indexer::LightningIndexer::from_options(&stream, sparse)?,
+                loop_diag: crate::loop_diag::LoopDiag::from_options(sparse),
                 wide: None,
                 #[cfg(feature = "q4")]
                 q4_integer,
@@ -1021,6 +1070,9 @@ impl Device {
             Err(error) if previous.is_some() => return Err(reload::after_failure(error, &stream)),
             result => result?,
         };
+        if device.indexer.is_some() {
+            device.load_wht()?;
+        }
         match &mut device.weights {
             WeightStorage::Q4(cache) => {
                 if let Some(previous) = previous {
@@ -1069,6 +1121,7 @@ impl Device {
     }
 
     /// Decode experts take Q8 activations (CUDA Q4 models; INK_Q4_INTEGER_GU=0 disables).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) fn q8_experts(&self) -> bool {
         #[cfg(all(feature = "cuda", feature = "q4"))]
         {
@@ -1259,10 +1312,16 @@ impl Device {
         )
     }
 
-    fn active_act(&self) -> &Buffer<f32> {
+    pub(super) fn active_act(&self) -> &Buffer<f32> {
         self.wide
             .as_ref()
             .map_or(&self.act, |wide| wide.act.buffer())
+    }
+
+    pub(super) fn active_act_mut(&mut self) -> &mut Buffer<f32> {
+        self.wide
+            .as_mut()
+            .map_or(&mut self.act, |wide| wide.act.buffer_mut())
     }
 
     pub(super) fn read_logits(&self, arena: Arena, n_vocab: usize) -> Result<Vec<f32>> {
@@ -2437,6 +2496,8 @@ impl Device {
             let module = crate::driver::load_module(&self.ctx, bytes)?;
             for id in [
                 KernelId::WhtQuery,
+                KernelId::WhtComputeDcMean,
+                KernelId::WhtComputeDcMeanArena,
                 KernelId::WhtImportPage,
                 KernelId::WhtImportSummary,
                 KernelId::WhtRecentSave,
@@ -2451,10 +2512,43 @@ impl Device {
                 KernelId::WhtSealChunk,
                 KernelId::WhtSelect,
                 KernelId::WhtSelectIndependent,
+                KernelId::WhtKExactScore,
+                KernelId::WhtKExactScoreIndependent,
+                KernelId::WhtKExactTopk,
+                KernelId::IndexerProjK,
+                KernelId::IndexerProjQ,
+                KernelId::IndexerScore,
+                KernelId::IndexerScoreIndependent,
+                KernelId::IndexerTopk,
+                KernelId::IndexerTopkUnion,
+                KernelId::TapPackHk,
+                KernelId::WhtCrossPass,
+                KernelId::WhtOrMask,
             ] {
                 self.functions.bind(id, module.load_function(id.name())?);
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn compute_wht_dc_mean(
+        &self,
+        target: &mut Buffer<f32>,
+        [k, stride]: [usize; 2],
+        n_toks: usize,
+        kv8: bool,
+    ) -> Result<()> {
+        use super::model::NKV;
+        let n_toks = u32::try_from(n_toks)?;
+        let kv8 = u32::from(kv8);
+        let mut kern = self.stream.launch_builder(self.functions.require(KernelId::WhtComputeDcMean));
+        kern.arg(self.full.buffer()).arg(&mut *target).arg(&k).arg(&stride).arg(&n_toks).arg(&kv8);
+        let config = LaunchConfig {
+            grid_dim: (NKV as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { kern.launch(config)? };
         Ok(())
     }
 
@@ -2466,20 +2560,22 @@ impl Device {
         [k, v, stride]: [usize; 3],
         page: usize,
         kv8: bool,
+        dc_mean_addr: u64,
+        style: u32,
     ) -> Result<()> {
         use super::model::NKV;
         let visit = slot as u32;
         let kv8 = u32::from(kv8);
         let mut pack = self.stream.launch_builder(self.functions.require(KernelId::WhtImportPage));
         pack.arg(self.full.buffer()).arg(&mut *target).arg(&visit)
-            .arg(&k).arg(&v).arg(&stride).arg(&kv8);
+            .arg(&k).arg(&v).arg(&stride).arg(&kv8).arg(&dc_mean_addr);
         let config = |grid_dim| LaunchConfig {
             grid_dim, block_dim: (128, 1, 1), shared_mem_bytes: 0,
         };
         unsafe { pack.launch(config((128, NKV as u32, 1)))? };
         let logical = u32::try_from(page)?;
         let mut seal = self.stream.launch_builder(self.functions.require(KernelId::WhtImportSummary));
-        seal.arg(&*target).arg(summary).arg(&logical);
+        seal.arg(&*target).arg(summary).arg(&logical).arg(&style);
         unsafe { seal.launch(config((NKV as u32, 1, 1)))? };
         Ok(())
     }

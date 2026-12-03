@@ -45,6 +45,7 @@ fn base_opts(model: &str, kv_exact: bool, kv4: Option<Kv4Selection>, drafter: Dr
         kv_v8_on_spill: false,
         kv4,
         kv_exact,
+        sparse: Default::default(),
         reuse_prefix_tokens: None,
         local_slots: false,
         guidance: Guidance::Hidden,

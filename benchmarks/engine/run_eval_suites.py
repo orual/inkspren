@@ -61,6 +61,11 @@ ARMS: dict[str, dict[str, Any]] = {
         "kv_mode": "kv8_auto_sparse",
         "flags": ["--profile", "ws3p", "--patch", "think-compress:5.0"],
     },
+    "kv8_wht4_dec128": {
+        "label": "KV8 + Wht4Sub16 v_dot4 + dec128 + 12288 cold cache",
+        "kv_mode": "kv8_auto_sparse",
+        "flags": [],
+    },
 }
 
 

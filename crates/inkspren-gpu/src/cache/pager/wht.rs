@@ -5,7 +5,7 @@ mod tests;
 use super::{Device, DevicePage, Result, table_capacity};
 use crate::model::abi::Argument;
 use crate::cache::DedicatedBuffer;
-use crate::driver::{Buffer, DevicePtrMut};
+use crate::driver::{Buffer, DevicePtr, DevicePtrMut};
 use crate::model::{EXT, HD, N_SLOT, NH, NKV};
 use crate::cache::paged_attention::PagedArgs;
 
@@ -55,6 +55,12 @@ impl RecentArgs {
 }
 
 const SUMMARY_PAGE_BYTES: usize = NKV * 416;
+const QUEST_SUMMARY_PAGE_BYTES: usize = NKV * 528;
+const QUEST_SUMMARY_WORDS: usize = QUEST_SUMMARY_PAGE_BYTES / size_of::<u32>();
+const WHT4_SUMMARY_PAGE_BYTES: usize = NKV * 1200;
+const WHT4_SUMMARY_WORDS: usize = WHT4_SUMMARY_PAGE_BYTES / size_of::<u32>();
+const KEXACT_SUMMARY_PAGE_BYTES: usize = NKV * 8592;
+const KEXACT_SUMMARY_WORDS: usize = KEXACT_SUMMARY_PAGE_BYTES / size_of::<u32>();
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -64,14 +70,39 @@ pub(crate) struct SparseArgs {
     work: [u32; 2],
     pins: [u32; 2],
     counters: [u32; 2],
-    style: u32,
+    pub style: u32,
     pub far: u32,
     pub top: u32,
     words: u32,
+    use_centroids: u32,
 }
-const _: () = assert!(size_of::<SparseArgs>() == 772 && align_of::<SparseArgs>() == 4);
+const _: () = assert!(size_of::<SparseArgs>() == 784 && align_of::<SparseArgs>() == 4);
 // Pointers are serialized as two initialized words; owners live on the same stream.
 unsafe impl Argument for SparseArgs {}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct CrossPassArgs {
+    pub sparse: SparseArgs,
+    pub votes: [u32; 2],
+    pub mode: u32,
+    pub min_votes: u32,
+    pub groups: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<CrossPassArgs>() == 808 && align_of::<CrossPassArgs>() == 4);
+unsafe impl Argument for CrossPassArgs {}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct OrMaskArgs {
+    pub sparse: SparseArgs,
+    pub extra_mask: [u32; 2],
+    pub mask_words: u32,
+    pub groups: u32,
+}
+const _: () = assert!(size_of::<OrMaskArgs>() == 800 && align_of::<OrMaskArgs>() == 4);
+unsafe impl Argument for OrMaskArgs {}
 
 const B1_MAX_TILES: usize = 64;
 const B1_PAGES_PER_TILE: usize = 4;
@@ -100,7 +131,7 @@ pub(crate) struct FoldArgs {
     end: u32,
     emit: u32,
 }
-const _: () = assert!(size_of::<FoldArgs>() == 808 && align_of::<FoldArgs>() == 4);
+const _: () = assert!(size_of::<FoldArgs>() == 820 && align_of::<FoldArgs>() == 4);
 // Matches the HIP struct; included buffers and the page owners live on the same stream.
 unsafe impl Argument for FoldArgs {}
 
@@ -125,6 +156,7 @@ impl FoldArgs {
             far: 0,
             top: 0,
             words: 0,
+            use_centroids: 1,
         });
         Self {
             sparse: SparseArgs { base, ..sparse },
@@ -146,7 +178,7 @@ pub(crate) struct FetchArgs {
     target: [u32; 2],
     words: u32,
 }
-const _: () = assert!(size_of::<FetchArgs>() == 784 && align_of::<FetchArgs>() == 4);
+const _: () = assert!(size_of::<FetchArgs>() == 796 && align_of::<FetchArgs>() == 4);
 // Initialized words; the output buffer remains owned through readback.
 unsafe impl Argument for FetchArgs {}
 
@@ -210,17 +242,146 @@ struct Scratch {
     layout: ScratchLayout,
 }
 
+/// Entropy + attractor-triggered dynamic decode_top broadening (`INK_ADAPTIVE_TOP=1`).
+struct AdaptiveBroaden {
+    ladder: Vec<usize>,
+    rung: usize,
+    h_ema: f32,
+    m_ema: f32,
+    init: bool,
+    cooldown: u32,
+    calm_streak: u32,
+    last_far: usize,
+    updates: u64,
+}
+
+impl AdaptiveBroaden {
+    fn from_options(base_top: usize, sparse: &inkspren_core::runtime::SparseOptions) -> Option<Self> {
+        if !sparse.wht_adaptive_top {
+            return None;
+        }
+        let max_top = sparse.wht_adaptive_max_top.clamp(base_top.max(24), 512);
+        let mut ladder = vec![base_top.min(max_top)];
+        for &r in &[64usize, 128, 256, max_top] {
+            if r > *ladder.last().unwrap() && r <= max_top {
+                ladder.push(r);
+            }
+        }
+        eprintln!(
+            "[adaptive-top] enabled: ladder={ladder:?} (H_ema>0.18 | m_ema<8.5 | max_hist>0.85 -> widen)"
+        );
+        Some(Self {
+            ladder,
+            rung: 0,
+            h_ema: 0.0,
+            m_ema: 12.0,
+            init: false,
+            cooldown: 0,
+            calm_streak: 0,
+            last_far: 0,
+            updates: 0,
+        })
+    }
+
+    fn current_top(&self, far_pages: usize) -> usize {
+        if !self.init && far_pages >= 512 && self.ladder.len() > 1 {
+            // Long context (>=64k): start decode at rung 1 (64 pages) so gen=0..8
+            // doesn't start blind before the first entropy sample arrives.
+            return self.ladder[1];
+        }
+        self.ladder[self.rung]
+    }
+
+    fn max_top(&self) -> usize {
+        *self.ladder.last().unwrap_or(&128)
+    }
+
+    fn update(&mut self, entropy: f32, margin: f32, max_cos_hist: f32, far_pages: usize) {
+        if far_pages < self.last_far {
+            // New request with smaller context: reset state
+            self.rung = 0;
+            self.init = false;
+            self.cooldown = 0;
+            self.calm_streak = 0;
+            self.updates = 0;
+        }
+        self.last_far = far_pages;
+        if !self.init {
+            self.h_ema = entropy;
+            self.m_ema = margin;
+            if far_pages >= 512 && self.ladder.len() > 1 {
+                self.rung = 1;
+            }
+            self.init = true;
+        } else {
+            self.h_ema = 0.65 * self.h_ema + 0.35 * entropy;
+            self.m_ema = 0.65 * self.m_ema + 0.35 * margin;
+        }
+        self.updates += 1;
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+        let uncertain = self.h_ema > 0.18 || self.m_ema < 8.5;
+        let looping = max_cos_hist > 0.85;
+        let calm = self.h_ema < 0.08 && self.m_ema > 10.5 && max_cos_hist < 0.78;
+        if (uncertain || looping) && self.cooldown == 0 && self.rung + 1 < self.ladder.len() {
+            let old = self.ladder[self.rung];
+            self.rung += 1;
+            let new = self.ladder[self.rung];
+            self.cooldown = 2;
+            self.calm_streak = 0;
+            eprintln!(
+                "[adaptive-top] upd={} far={} H_ema={:.3} m_ema={:.2} hist={:.3} ({}) -> decode_top {} -> {}",
+                self.updates,
+                far_pages,
+                self.h_ema,
+                self.m_ema,
+                max_cos_hist,
+                if looping { "loop" } else { "uncertain" },
+                old,
+                new
+            );
+        } else if calm {
+            self.calm_streak += 1;
+            if self.calm_streak >= 4 && self.rung > 0 {
+                let old = self.ladder[self.rung];
+                self.rung -= 1;
+                let new = self.ladder[self.rung];
+                self.calm_streak = 0;
+                eprintln!(
+                    "[adaptive-top] upd={} far={} H_ema={:.3} m_ema={:.2} hist={:.3} (calm) -> decode_top {} -> {}",
+                    self.updates,
+                    far_pages,
+                    self.h_ema,
+                    self.m_ema,
+                    max_cos_hist,
+                    old,
+                    new
+                );
+            }
+        } else {
+            self.calm_streak = 0;
+        }
+    }
+}
+
 pub(crate) struct Selection {
     top: usize,
+    decode_top: Option<usize>,
+    adaptive: Option<AdaptiveBroaden>,
+    style: u32,
+    use_centroids: u32,
     capacity: usize,
     anchors: Box<[usize]>,
+    pub(crate) cross_pass_min_votes: u32,
+    cross_pass_votes: Option<Buffer<u32>>,
     summaries: [Option<DedicatedBuffer<u32>>; N_SLOT],
     scratch: Option<Scratch>,
 }
 
 impl Selection {
     pub fn new(
-        _device: &Device,
+        device: &Device,
         top: Option<usize>,
         limit: usize,
         anchors: &[usize],
@@ -238,13 +399,122 @@ impl Selection {
         {
             return Err(crate::CacheError::WhtInvalidAnchor.into());
         }
+        let sparse = &device.sparse;
+        let style = match sparse.wht_style {
+            inkspren_core::runtime::WhtStyle::Wht2 => 1u32,
+            inkspren_core::runtime::WhtStyle::Quest => {
+                eprintln!("[wht] summary style=quest (int8 min/max bounds, 528 B/head-page)");
+                2u32
+            }
+            inkspren_core::runtime::WhtStyle::Wht4 => {
+                eprintln!("[wht] summary style=wht4 (16x8-tok 4-bit subblocks, 1200 B/head-page)");
+                4u32
+            }
+            inkspren_core::runtime::WhtStyle::Kexact => {
+                eprintln!("[wht] summary style=kexact (GPU K-only exact KV4 scorer, 8592 B/head-page)");
+                6u32
+            }
+        };
+        let decode_top = sparse.wht_decode_top.map(|v| {
+            let clamped = v.clamp(1, 128);
+            eprintln!("[wht] decode-only top={clamped} pages ({} tokens)", clamped * 128);
+            clamped
+        });
+        let cross_pass_min_votes = sparse.wht_cross_pass_pin;
+        if cross_pass_min_votes > 0 {
+            eprintln!("[wht] cross-pass consensus page pinning enabled: min_votes={cross_pass_min_votes}");
+        }
+        let use_centroids_bit = if sparse.wht_centroid {
+            1u32
+        } else {
+            eprintln!("[wht] far-page centroid folding DISABLED (wht_centroid=false)");
+            0u32
+        };
+        let stratify_buckets = sparse.wht_stratify.min(64);
+        if stratify_buckets > 0 {
+            eprintln!(
+                "[wht] additive chronological stratification ENABLED: +{stratify_buckets} time-bucket top-1 pages (wht_stratify={stratify_buckets})"
+            );
+        }
+        let use_centroids = use_centroids_bit | (stratify_buckets << 8);
+        let base_top_val = decode_top.unwrap_or_else(|| top.unwrap_or(capacity));
+        let adaptive = AdaptiveBroaden::from_options(base_top_val, sparse);
         Ok(Self {
             top: top.unwrap_or(capacity),
+            decode_top,
+            adaptive,
+            style,
+            use_centroids,
             capacity,
             anchors: anchors.into_boxed_slice(),
+            cross_pass_min_votes,
+            cross_pass_votes: None,
             summaries: std::array::from_fn(|_| None),
             scratch: None,
         })
+    }
+
+    pub(crate) fn style_id(&self) -> u32 {
+        self.style
+    }
+
+    pub(crate) fn current_top(&self, is_decode: bool, far_pages: usize) -> usize {
+        if is_decode {
+            if let Some(ad) = &self.adaptive {
+                return ad.current_top(far_pages);
+            }
+            if let Some(dt) = self.decode_top {
+                return dt;
+            }
+        }
+        self.top
+    }
+
+    pub(crate) fn update_adaptive_top(
+        &mut self,
+        entropy: f32,
+        margin: f32,
+        max_cos_hist: f32,
+        far_pages: usize,
+    ) {
+        if let Some(ad) = self.adaptive.as_mut() {
+            ad.update(entropy, margin, max_cos_hist, far_pages);
+        }
+    }
+
+    pub fn prepare_cross_pass(
+        &mut self,
+        device: &Device,
+        slot: usize,
+        far: usize,
+    ) -> Result<Option<([u32; 2], u32, u32)>> {
+        if self.cross_pass_min_votes == 0 || far == 0 {
+            return Ok(None);
+        }
+        let mode = match slot {
+            5 => 0,                           // prelude: reset & record
+            11 | 17 | 29 | 35 | 41 | 47 => 1, // loop passes 1-3: pin-if-hot + accumulate
+            23 => 2,                          // coda: pin-if-hot
+            _ => return Ok(None),
+        };
+        if self.cross_pass_votes.as_ref().is_none_or(|b| b.len() < far) {
+            let cap = far.next_power_of_two().max(1024);
+            let next = device.stream.alloc_zeros::<u32>(cap)?;
+            device.stream.synchronize()?;
+            self.cross_pass_votes = Some(next);
+        }
+        let buf = self.cross_pass_votes.as_mut().unwrap();
+        let (ptr, _guard) = buf.device_ptr_mut(&device.stream);
+        Ok(Some((address(ptr as usize), mode, self.cross_pass_min_votes)))
+    }
+
+    fn summary_words(&self) -> usize {
+        match self.style {
+            2 => QUEST_SUMMARY_WORDS,
+            4 => WHT4_SUMMARY_WORDS,
+            6 => KEXACT_SUMMARY_WORDS,
+            _ => SUMMARY_WORDS,
+        }
     }
 
     fn bytes(&self) -> usize {
@@ -278,20 +548,26 @@ impl Selection {
 
     fn summary_growth(&self, slot: usize, end: usize) -> usize {
         let complete = end / PAGE_ROWS;
+        let sw = self.summary_words();
         if complete == 0
             || self.summaries[slot]
                 .as_ref()
-                .is_some_and(|a| a.buffer().len() >= complete * SUMMARY_WORDS)
+                .is_some_and(|a| a.buffer().len() >= complete * sw)
         {
             0
         } else {
-            allocation_pages(complete, self.capacity) * SUMMARY_WORDS
+            let pages = if self.style == 6 {
+                complete.next_multiple_of(256).min(self.capacity)
+            } else {
+                allocation_pages(complete, self.capacity)
+            };
+            pages * sw
         }
     }
 
     fn scratch_growth_bytes(&self, end: usize) -> usize {
         self.scratch_growth(end).map_or(0, |pages| {
-            ScratchLayout::new(pages, !self.anchors.is_empty()).words() * size_of::<u32>()
+            ScratchLayout::new(pages, true).words() * size_of::<u32>()
         })
     }
 
@@ -306,7 +582,7 @@ impl Selection {
         let logical = end.div_ceil(PAGE_ROWS);
         assert!(logical <= self.capacity);
         if let Some(pages) = self.scratch_growth(end) {
-            let layout = ScratchLayout::new(pages, !self.anchors.is_empty());
+            let layout = ScratchLayout::new(pages, true);
             let bytes = layout.words() * size_of::<u32>();
             device.check_required_kv(occupied, bytes)?;
             let mut buffer =
@@ -337,11 +613,12 @@ impl Selection {
         if bound == 0 {
             return Ok(());
         }
+        let sw = self.summary_words();
         let owner = &mut self.summaries[slot];
         device.check_required_kv(occupied, bound * size_of::<u32>())?;
         let mut next = Self::allocate(device, bound, "WHT summary allocation failed")?;
         if let Some(old) = owner.as_ref() {
-            let prefix = summary_prefix(previous_rows);
+            let prefix = 0..previous_rows / PAGE_ROWS * sw;
             let copied = if prefix.is_empty() {
                 Ok(())
             } else {
@@ -365,6 +642,7 @@ impl Selection {
         device: &mut Device,
         slot: usize,
         first: usize,
+        rows: usize,
         base: WhtArgs,
         issue: impl FnOnce(&mut Device, SparseArgs) -> Result<T>,
     ) -> Result<T> {
@@ -374,7 +652,18 @@ impl Selection {
             let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);
             (ptr as usize, Some(guard))
         });
-        let (work, pins, ww) = if self.top > 0 && self.top < far {
+        let base_top = if rows <= 8 {
+            if let Some(ad) = &self.adaptive {
+                ad.current_top(far)
+            } else {
+                self.decode_top.unwrap_or(self.top)
+            }
+        } else {
+            self.top
+        };
+        let top_cap = self.adaptive.as_ref().map_or(128, |ad| ad.max_top());
+        let effective_top = base_top.min(top_cap);
+        let (work, pins, ww) = if effective_top > 0 && effective_top < far {
             let scratch = self
                 .scratch
                 .as_mut()
@@ -382,7 +671,7 @@ impl Selection {
             assert!(far <= scratch.pages);
             let (ptr, guard) = scratch.buffer.buffer_mut().device_ptr_mut(&stream);
             let work = ptr as usize;
-            let pins = if scratch.layout.pins == 0 {
+            let pins = if scratch.layout.pins == 0 || self.anchors.is_empty() {
                 0
             } else {
                 work + scratch.layout.work * size_of::<u32>()
@@ -397,10 +686,11 @@ impl Selection {
             work: address(work),
             pins: address(pins),
             counters: [0, 0],
-            style: 1,
+            style: self.style,
             far: far as u32,
-            top: self.top as u32,
+            top: effective_top as u32,
             words: far.div_ceil(32) as u32,
+            use_centroids: self.use_centroids,
         };
         let result = issue(device, args);
         drop((sw, ww));
@@ -437,8 +727,9 @@ pub(crate) struct WhtArgs {
     pub valid_rows: u32,
     pub first_row: u32,
     pub row_count: u32,
+    pub dc_mean: [u32; 2],
 }
-const _: () = assert!(size_of::<WhtArgs>() == 724 && align_of::<WhtArgs>() == 4);
+const _: () = assert!(size_of::<WhtArgs>() == 732 && align_of::<WhtArgs>() == 4);
 // The layout consists of initialized 32-bit words and contains no pointers.
 unsafe impl Argument for WhtArgs {}
 
@@ -453,6 +744,7 @@ pub(crate) struct Visit {
     pub(crate) pages: Vec<Page>,
     pub(crate) first_device: usize,
     pub(crate) table: Option<Buffer<u64>>,
+    pub(crate) dc_mean: Option<Buffer<f32>>,
 }
 
 pub(crate) struct Recent {
@@ -475,6 +767,8 @@ pub(crate) struct Pool {
     pub cold: cold::Cold,
     pub fetch: Option<Buffer<u32>>,
     pub recent: Option<Recent>,
+    pub(crate) salsa_oracle: Option<crate::salsa_oracle::SalsaOracle>,
+    dc_mean_enabled: bool,
     payload_cap: Option<usize>,
     trial: Option<Trial>,
 }
@@ -485,22 +779,80 @@ impl Pool {
         limit: usize,
         visits: usize,
         payload_cap: Option<usize>,
+        sparse: &inkspren_core::runtime::SparseOptions,
     ) -> Result<Self> {
         let bytes =
             u64::try_from(limit.div_ceil(PAGE_ROWS))? * visits as u64 * mode.page_bytes() as u64;
+        let cold_reserve = sparse
+            .wht_cold_cache_pages
+            .map_or(4096, |v| v.clamp(64, 32768));
+        let dc_mean_enabled = sparse.wht_dc_mean;
+        if dc_mean_enabled {
+            eprintln!("[wht] DC key mean subtraction ENABLED (wht_dc_mean=true)");
+        }
         Ok(Self {
             mode,
             visits: std::array::from_fn(|_| Visit::default()),
             pages: 0,
             partial: None,
             selection: None,
-            cold: cold::Cold::new(cold::Backing::new(mode.page_bytes(), bytes, bytes, None))
-                .with_cache_reserve(2048),
+            cold: cold::Cold::new(
+                cold::Backing::new(mode.page_bytes(), bytes, bytes, None),
+                sparse.wht_cold_async_dma,
+            )
+            .with_cache_reserve(cold_reserve),
             fetch: None,
             recent: None,
+            salsa_oracle: if mode == Mode::Kv4 {
+                crate::salsa_oracle::SalsaOracle::from_options(sparse)
+            } else {
+                None
+            },
+            dc_mean_enabled,
             payload_cap,
             trial: None,
         })
+    }
+
+    pub(crate) fn set_selection(
+        &mut self,
+        selection: Selection,
+        sparse: &inkspren_core::runtime::SparseOptions,
+    ) {
+        if self.mode == Mode::Kv4 && selection.style == 6 && sparse.wht_v_only_cache {
+            self.cold.enable_v_only(sparse.wht_cold_cache_pages.is_none());
+        }
+        self.selection = Some(selection);
+    }
+
+    pub(crate) fn dc_mean_addr(&self, device: &Device, slot: usize) -> [u32; 2] {
+        match &self.visits[slot].dc_mean {
+            Some(buf) => {
+                let (ptr, _guard) = buf.device_ptr(&device.stream);
+                address(ptr as usize)
+            }
+            None => [0, 0],
+        }
+    }
+
+    /// When WHT starts directly at pos == 0 (no dense->paged migration), allocate the
+    /// per-visit DC mean buffer on chunk 0 and return `Some(addr)` so the scheduler can
+    /// populate it from the prepared arena before `k_wht_query` / `k_wht_append_chunk`.
+    pub(crate) fn ensure_dc_mean_buf(
+        &mut self,
+        device: &Device,
+        slot: usize,
+    ) -> Result<Option<[u32; 2]>> {
+        if !self.dc_mean_enabled || self.visits[slot].dc_mean.is_some() {
+            return Ok(None);
+        }
+        let buf: Buffer<f32> = device.stream.alloc_zeros(NKV * HD)?;
+        let addr = {
+            let (ptr, _guard) = buf.device_ptr(&device.stream);
+            address(ptr as usize)
+        };
+        self.visits[slot].dc_mean = Some(buf);
+        Ok(Some(addr))
     }
 
     pub fn bytes(&self) -> usize {
@@ -520,6 +872,12 @@ impl Pool {
                 .visits
                 .iter()
                 .filter_map(|v| v.table.as_ref())
+                .map(Buffer::num_bytes)
+                .sum::<usize>()
+            + self
+                .visits
+                .iter()
+                .filter_map(|v| v.dc_mean.as_ref())
                 .map(Buffer::num_bytes)
                 .sum::<usize>()
     }
@@ -578,6 +936,18 @@ impl Pool {
         self.reserve_decode_partial(device, overhead, end)?;
         let vw = encoding.vector_words();
         let stride = cap * vw;
+        if self.dc_mean_enabled && previous == 0 && self.visits[slot].dc_mean.is_none() {
+            let mut buf: Buffer<f32> = device.stream.alloc_zeros(NKV * HD)?;
+            device.compute_wht_dc_mean(&mut buf, [k, stride], end.min(2048), encoding.is_kv8())?;
+            self.visits[slot].dc_mean = Some(buf);
+        }
+        let dc_mean_addr = match &self.visits[slot].dc_mean {
+            Some(buf) => {
+                let (ptr, _guard) = buf.device_ptr(&device.stream);
+                ptr as u64
+            }
+            None => 0u64,
+        };
         for index in previous / PAGE_ROWS..count {
             let physical = index * PAGE_ROWS % cap;
             assert!(physical + PAGE_ROWS <= cap);
@@ -605,19 +975,29 @@ impl Pool {
             let charge = overhead + self.allocation();
             let scratch = &mut self.recent.as_mut().unwrap().scratch;
             let owner = resident.as_mut().unwrap_or(scratch);
-            let summary = self.selection.as_mut().unwrap().summaries[slot].as_mut().unwrap();
+            let sel = self.selection.as_mut().unwrap();
+            let sel_style = sel.style;
+            let summary = sel.summaries[slot].as_mut().unwrap();
             device.import_wht_page(owner.buffer_mut(), summary.buffer_mut(), slot,
                                    [k + physical * vw, v + physical * vw, stride], index,
-                                   encoding.is_kv8())?;
+                                   encoding.is_kv8(), dc_mean_addr, sel_style)?;
             let visit = &mut self.visits[slot];
             let page = if let Some(owner) = resident {
                 device.publish_page_encoding(owner.buffer(), visit.table.as_mut().unwrap(), index, false)?;
                 self.pages += 1;
                 Page::Device(owner)
             } else {
-                let location = self.cold.spill(&device.stream, scratch.buffer(), |bytes| {
-                    device.check_required_kv(charge, bytes)
-                })?;
+                let oracle = self.salsa_oracle.as_ref();
+                let location = self.cold.spill(
+                    &device.stream,
+                    scratch.buffer(),
+                    |bytes| device.check_required_kv(charge, bytes),
+                    |payload| {
+                        if let Some(o) = oracle {
+                            o.ingest_kv4_page(slot, index, payload);
+                        }
+                    },
+                )?;
                 assert_eq!(visit.first_device, index);
                 visit.first_device += 1;
                 Page::Backed(location)
@@ -701,9 +1081,18 @@ impl Pool {
         let Page::Device(owner) = entry else {
             unreachable!("hot range starts here")
         };
-        let location = self.cold.spill(&device.stream, owner.buffer(), |bytes| {
-            device.check_required_kv(charge, bytes)
-        })?;
+        let page_id = visit.first_device;
+        let oracle = self.salsa_oracle.as_ref();
+        let location = self.cold.spill(
+            &device.stream,
+            owner.buffer(),
+            |bytes| device.check_required_kv(charge, bytes),
+            |payload| {
+                if let Some(o) = oracle {
+                    o.ingest_kv4_page(slot, page_id, payload);
+                }
+            },
+        )?;
         let Page::Device(owner) = std::mem::replace(entry, Page::Backed(location)) else {
             unreachable!()
         };

@@ -270,6 +270,29 @@ impl From<Kv4> for inkspren_core::Kv4Selection {
     }
 }
 
+/// WHT sparse summary index style for the ROCm KV4 pager.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
+pub(crate) enum WhtStyleArg {
+    Wht2,
+    Quest,
+    Wht4,
+    #[default]
+    Kexact,
+}
+
+impl From<WhtStyleArg> for inkspren_core::runtime::WhtStyle {
+    fn from(value: WhtStyleArg) -> Self {
+        match value {
+            WhtStyleArg::Wht2 => Self::Wht2,
+            WhtStyleArg::Quest => Self::Quest,
+            WhtStyleArg::Wht4 => Self::Wht4,
+            WhtStyleArg::Kexact => Self::Kexact,
+        }
+    }
+}
+
 /// Every setting shared by the inference commands. Doc comments are the help text; the defaults
 /// are the lowest layer. Backend-specific meaning is decided by [`policy`], never by omission.
 #[derive(Debug, Facet)]
@@ -453,6 +476,81 @@ pub(crate) struct Settings {
     /// Override recurrent loop pass count (1..=3; Metal today; ROCm/CUDA pending).
     #[facet(default)]
     pub(crate) n_pass: Option<usize>,
+    /// WHT sparse summary index style: kexact (default), wht2, quest, or wht4 (ROCm).
+    #[facet(default)]
+    pub(crate) wht_style: WhtStyleArg,
+    /// WHT sparse top-K far pages per query group (1..=128, default 64; ROCm).
+    #[facet(default = 64)]
+    pub(crate) wht_top: usize,
+    /// Optional decode-only override for WHT sparse top-K pages (1..=128; ROCm).
+    #[facet(default)]
+    pub(crate) wht_decode_top: Option<usize>,
+    /// Additive chronological stratification buckets for kexact top-K (0..=64, default 16; ROCm).
+    #[facet(default = 16)]
+    pub(crate) wht_stratify: u32,
+    /// Fold unselected far-page centroids into attention (default false; ROCm).
+    #[facet(default)]
+    pub(crate) wht_centroid: Option<bool>,
+    /// Subtract per-(visit, kv_head) DC key mean before WHT packing (default false; ROCm).
+    #[facet(default)]
+    pub(crate) wht_dc_mean: bool,
+    /// GPU cold-page cache capacity in pages (64..=32768; ROCm).
+    #[facet(default)]
+    pub(crate) wht_cold_cache_pages: Option<usize>,
+    /// Store V-only pages (66 KiB) in GPU cold cache when using kexact (default true; ROCm).
+    #[facet(default)]
+    pub(crate) wht_v_only_cache: Option<bool>,
+    /// Dual-stream async DMA staging for dense full-kv4 cold fetches (ROCm).
+    #[facet(default)]
+    pub(crate) wht_cold_async_dma: bool,
+    /// Adaptive decode top-K broadening on loop-sensor triggers (ROCm).
+    #[facet(default)]
+    pub(crate) wht_adaptive_top: bool,
+    /// Maximum top-K pages for adaptive broadening (default 256; ROCm).
+    #[facet(default = 256)]
+    pub(crate) wht_adaptive_max_top: usize,
+    /// Cross-pass consensus page pinning minimum votes (0 = off; ROCm).
+    #[facet(default)]
+    pub(crate) wht_cross_pass_pin: u32,
+    /// Path to distilled Lightning Indexer weights (.safetensors; ROCm).
+    #[facet(default)]
+    pub(crate) indexer_path: Option<PathBuf>,
+    /// Hybrid WHT4 + indexer top-K page union count (0 = off; ROCm).
+    #[facet(default)]
+    pub(crate) indexer_hybrid_top: usize,
+    /// Directory to dump indexer distillation tap shards (ROCm).
+    #[facet(default)]
+    pub(crate) indexer_tap_dir: Option<PathBuf>,
+    /// Number of queries sampled per indexer tap shard (default 128; ROCm).
+    #[facet(default = 128)]
+    pub(crate) indexer_tap_queries: usize,
+    /// Enable CPU Salsa exact-K oracle alongside sparse selection (ROCm).
+    #[facet(default)]
+    pub(crate) salsa_oracle: bool,
+    /// Top-K pages returned by the CPU Salsa oracle (default 24; ROCm).
+    #[facet(default = 24)]
+    pub(crate) salsa_oracle_top: usize,
+    /// CPU worker threads for the Salsa oracle (default 6; ROCm).
+    #[facet(default = 6)]
+    pub(crate) salsa_oracle_threads: usize,
+    /// Cap wide prefill batch width (e.g. 1536, 2048; ROCm).
+    #[facet(default)]
+    pub(crate) max_wide_width: Option<usize>,
+    /// Cap resident GPU weight budget in MiB for MoE expert spilling (ROCm).
+    #[facet(default)]
+    pub(crate) weight_budget_mib: Option<usize>,
+    /// Per-expert GPU hot-cache slots for spilled MoE banks (0 = off; ROCm).
+    #[facet(default)]
+    pub(crate) expert_hot_slots: usize,
+    /// Async double-buffered layer prefetch for spilled MoE banks (ROCm).
+    #[facet(default)]
+    pub(crate) expert_prefetch: bool,
+    /// JSONL output path for loop-sensor diagnostic telemetry (ROCm).
+    #[facet(default)]
+    pub(crate) loop_diag: Option<PathBuf>,
+    /// Emit loop-diag telemetry every N decode steps (default 8; ROCm).
+    #[facet(default = 8)]
+    pub(crate) loop_diag_every: usize,
 }
 
 /// Native inference engine for Thinking Machines' Inkling 2 Mini.
@@ -622,18 +720,13 @@ impl std::fmt::Display for Backend {
     }
 }
 
-/// Every setting, by field name, in help order; the warning pass walks this list.
-pub(crate) const SETTING_FIELDS: &[&str] = &[
-    "model", "prompt", "file", "max_tokens", "ctx", "effort", "system", "temp", "greedy", "top_p", "top_k",
-    "seed", "hide_thinking", "raw", "quiet", "reference", "drafter", "kv8", "kv_disk", "loopcd", "profile",
-    "kv_v8_on_spill", "kv4", "kv_exact", "local_slots", "reuse_prefix_tokens", "host", "port", "adapter", "max_kv",
-    "max_ticks", "silence_penalty", "parking_ram_mib", "parking_sessions",
-    "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
-    "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "loop_break", "patches",
-    "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
-    "fast", "dn_q4", "dn_q4_wht", "ws_patch", "n_pass",
-];
+/// Every setting field name in declaration order, derived directly from [`Settings`]'s [`Facet`] shape.
+pub(crate) fn setting_fields() -> impl Iterator<Item = &'static str> {
+    let facet::Type::User(facet::UserType::Struct(s)) = <Settings as facet::Facet>::SHAPE.ty else {
+        unreachable!("Settings is a struct")
+    };
+    s.fields.iter().map(|f| f.name)
+}
 
 /// The fallback that applies when a backend ignores a setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

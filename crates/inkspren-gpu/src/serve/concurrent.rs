@@ -833,6 +833,16 @@ impl Scheduler<'_> {
                                         }
                                     },
                                 );
+                            let top_tag = request
+                                .live
+                                .pager
+                                .as_ref()
+                                .and_then(|p| p.wht.as_ref())
+                                .and_then(|w| w.selection.as_ref())
+                                .map_or(String::new(), |sel| {
+                                    let far = crate::cache::pager::wht::far_pages(request.live.pos);
+                                    format!(" top={}", sel.current_top(phase != "prefill", far))
+                                });
                             let cache_tag = if c_hits + c_misses > 0 {
                                 format!(
                                     " cold_hit={:.1}%({c_hits}/{})",
@@ -852,7 +862,7 @@ impl Scheduler<'_> {
                                 let dpos = request.live.pos.saturating_sub(request.progress_pos);
                                 let rate = dpos as f64 / dt.as_secs_f64().max(1e-6);
                                 eprintln!(
-                                    "{lead}[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} w={} kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
+                                    "{lead}[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} w={} kv={enc}{top_tag} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
                                     request.request(), request.live.pos, total,
                                     100.0 * request.live.pos as f64 / total as f64, rate, request.width,
                                 );
@@ -862,7 +872,7 @@ impl Scheduler<'_> {
                                 let recent = dgen as f64 / dt.as_secs_f64().max(1e-6);
                                 let avg = gen as f64 / request.live.stats.gen_time.as_secs_f64().max(1e-6);
                                 eprintln!(
-                                    "{lead}[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
+                                    "{lead}[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc}{top_tag} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
                                     request.request(), request.live.pos,
                                 );
                             }

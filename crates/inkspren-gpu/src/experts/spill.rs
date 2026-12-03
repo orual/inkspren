@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::experts::ExpertAddress;
 use crate::Result;
-use crate::driver::{Buffer, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream};
+use crate::driver::{Buffer, DevicePtr, Event, Function, LaunchConfig, PushKernelArg, Stream};
 use std::{ops::Range, sync::Arc};
 
 const MASK_WORDS: usize = NEXP / u32::BITS as usize;
@@ -140,10 +140,182 @@ pub(crate) struct Traffic {
     pub bytes: u64,
 }
 
+/// Mode B per-expert Zipf hot cache on GPU across cold expert banks.
+/// Enabled via `INK_EXPERT_HOT_SLOTS=<N>` (e.g. `256` or `384`).
+struct HotExpertCache {
+    pool: Buffer<u8>,
+    gu_slot: usize,
+    slot_bytes: usize,
+    lookup: [[Option<u16>; NEXP]; N_PHYS],
+    owner: Vec<Option<(usize, usize)>>,
+    freq: Vec<u32>,
+    last: Vec<u64>,
+    tick: u64,
+}
+
+impl HotExpertCache {
+    fn new(stream: &Arc<Stream>, banks: &[Option<Bank>; N_PHYS], slots: usize) -> Result<Option<Self>> {
+        if slots == 0 {
+            return Ok(None);
+        }
+        let slots = slots.clamp(16, 2048);
+        let (mut gu_max, mut dn_max) = (0usize, 0usize);
+        for bank in banks.iter().flatten() {
+            gu_max = gu_max.max(bank.stacks[0].stride + bank.stacks[0].guard.len());
+            dn_max = dn_max.max(bank.stacks[1].stride + bank.stacks[1].guard.len());
+        }
+        if gu_max == 0 || dn_max == 0 {
+            return Ok(None);
+        }
+        let gu_slot = gu_max.next_multiple_of(128);
+        let down_slot = dn_max.next_multiple_of(128);
+        let slot_bytes = gu_slot + down_slot;
+        let total = slots * slot_bytes;
+        let pool = stream.alloc_zeros(total)?;
+        eprintln!(
+            "[expert-spill] Mode B Zipf hot cache enabled: slots={slots} ({:.1} MiB GPU, {:.2} MiB/expert)",
+            total as f64 / (1024.0 * 1024.0),
+            slot_bytes as f64 / (1024.0 * 1024.0),
+        );
+        Ok(Some(Self {
+            pool,
+            gu_slot,
+            slot_bytes,
+            lookup: [[None; NEXP]; N_PHYS],
+            owner: vec![None; slots],
+            freq: vec![0; slots],
+            last: vec![0; slots],
+            tick: 0,
+        }))
+    }
+
+    fn bytes(&self) -> usize {
+        self.pool.len()
+    }
+
+    fn slot_addrs(&self, base: u64, slot: usize) -> ExpertAddress {
+        let off = (slot * self.slot_bytes) as u64;
+        ExpertAddress {
+            gu: base + off,
+            down: base + off + self.gu_slot as u64,
+        }
+    }
+
+    /// Pick a free slot, or evict the coldest LFU/LRU slot not in `protected_want` for `layer`.
+    fn pick_victim(&self, layer: usize, protected_want: u128) -> usize {
+        if let Some(free) = self.owner.iter().position(Option::is_none) {
+            return free;
+        }
+        let mut best_slot = 0usize;
+        let mut best_key = (u32::MAX, u64::MAX);
+        for (idx, owner) in self.owner.iter().enumerate() {
+            if let Some((ol, oe)) = *owner {
+                if ol == layer && (protected_want & (1u128 << oe)) != 0 {
+                    continue;
+                }
+            }
+            let key = (self.freq[idx], self.last[idx]);
+            if key < best_key {
+                best_key = key;
+                best_slot = idx;
+            }
+        }
+        best_slot
+    }
+
+    fn upload_into_slot(
+        &mut self,
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        bank: &Bank,
+        layer: usize,
+        expert: usize,
+        slot: usize,
+    ) -> Result<u64> {
+        if let Some((old_l, old_e)) = self.owner[slot].take() {
+            self.lookup[old_l][old_e] = None;
+        }
+        let off = slot * self.slot_bytes;
+        let gu = &bank.stacks[0];
+        let gu_src = model.weights[layer].packed_span(
+            &model.g,
+            bank.dense + gu.at + expert * gu.stride,
+            gu.stride,
+        );
+        stream.memcpy_htod(gu_src, &mut self.pool.slice_mut(off..off + gu.stride))?;
+        let dn = &bank.stacks[1];
+        let dn_src = model.weights[layer].packed_span(
+            &model.g,
+            bank.dense + dn.at + expert * dn.stride,
+            dn.stride,
+        );
+        stream.memcpy_htod(
+            dn_src,
+            &mut self.pool.slice_mut(off + self.gu_slot..off + self.gu_slot + dn.stride),
+        )?;
+        self.owner[slot] = Some((layer, expert));
+        self.lookup[layer][expert] = Some(slot as u16);
+        self.freq[slot] = 1;
+        self.last[slot] = self.tick;
+        Ok((gu.stride + dn.stride) as u64)
+    }
+
+    fn decay_if_needed(&mut self) {
+        if self.tick & 4095 == 0 {
+            for f in &mut self.freq {
+                *f = (*f >> 1).max(1);
+            }
+        }
+    }
+}
+
+/// Mode C async double-buffered layer-prefetch ring for wide prefill across cold banks.
+/// Enabled via `INK_EXPERT_PREFETCH=1` (opt-in). Overlaps H2D upload of cold Layer `L_next`
+/// on a dedicated HIP copy stream with Layer `L`'s GPU compute on the main stream.
+struct PrefetchRing {
+    copy_stream: Arc<Stream>,
+    alt_stage: Buffer<u8>,
+    ready: Event,
+    done: Event,
+    pending: Option<(usize, u128)>,
+    hits: u64,
+}
+
+impl PrefetchRing {
+    fn new(stream: &Arc<Stream>, stage_bytes: usize, enabled: bool) -> Result<Option<Self>> {
+        if !enabled || stage_bytes == 0 {
+            return Ok(None);
+        }
+        let ctx = stream.context();
+        let copy_stream = ctx.new_stream()?;
+        let alt_stage = unsafe { stream.alloc(stage_bytes)? };
+        let ready = ctx.new_event(None)?;
+        let done = ctx.new_event(None)?;
+        eprintln!(
+            "[expert-spill] Mode C async layer-prefetch enabled ({:.1} MiB double-buffer on copy stream)",
+            stage_bytes as f64 / (1024.0 * 1024.0),
+        );
+        Ok(Some(Self {
+            copy_stream,
+            alt_stage,
+            ready,
+            done,
+            pending: None,
+            hits: 0,
+        }))
+    }
+
+    fn bytes(&self) -> usize {
+        self.alt_stage.len()
+    }
+}
+
 pub(crate) struct Spill {
     banks: [Option<Bank>; N_PHYS],
     mask: Buffer<u32>,
     stage: Buffer<u8>,
+    hot: Option<HotExpertCache>,
+    prefetch: Option<PrefetchRing>,
     table: Buffer<ExpertAddress>,
     layer: Option<usize>,
     loaded: u128,
@@ -155,11 +327,20 @@ impl Spill {
         (MASK_WORDS + 1) * size_of::<u32>() + NEXP * size_of::<ExpertAddress>()
     }
 
-    pub(crate) fn new(stream: &Arc<Stream>, layout: Placement) -> Result<Self> {
+    pub(crate) fn new(
+        stream: &Arc<Stream>,
+        layout: Placement,
+        hot_slots: usize,
+        prefetch_enabled: bool,
+    ) -> Result<Self> {
+        let hot = HotExpertCache::new(stream, &layout.banks, hot_slots)?;
+        let prefetch = PrefetchRing::new(stream, layout.stage_bytes, prefetch_enabled)?;
         Ok(Self {
             banks: layout.banks,
             mask: stream.alloc_zeros(MASK_WORDS + 1)?,
             stage: unsafe { stream.alloc(layout.stage_bytes)? },
+            hot,
+            prefetch,
             table: unsafe { stream.alloc(NEXP)? },
             layer: None,
             loaded: 0,
@@ -172,6 +353,73 @@ impl Spill {
     }
     pub(crate) fn bytes(&self) -> usize {
         self.stage.len()
+            + self.hot.as_ref().map_or(0, HotExpertCache::bytes)
+            + self.prefetch.as_ref().map_or(0, PrefetchRing::bytes)
+    }
+
+    fn consume_prefetched(&mut self, stream: &Arc<Stream>, layer: usize) -> Result<bool> {
+        let Some(pf) = self.prefetch.as_mut() else {
+            return Ok(false);
+        };
+        if let Some((pf_layer, pf_loaded)) = pf.pending {
+            if pf_layer == layer {
+                stream.wait(&pf.ready)?;
+                std::mem::swap(&mut self.stage, &mut pf.alt_stage);
+                self.layer = Some(layer);
+                self.loaded = pf_loaded;
+                pf.pending = None;
+                pf.hits += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn kick_prefetch_next(
+        &mut self,
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        after_layer: usize,
+    ) -> Result<()> {
+        let Some(next_layer) = (after_layer + 1..N_PHYS).find(|&l| self.banks[l].is_some()) else {
+            return Ok(());
+        };
+        let Some(pf) = self.prefetch.as_mut() else {
+            return Ok(());
+        };
+        if pf.pending.is_some_and(|(l, _)| l == next_layer) {
+            return Ok(());
+        }
+        let next_bank = self.banks[next_layer].as_ref().unwrap();
+        let mut need = u128::MAX;
+        if let Some(hot) = self.hot.as_ref() {
+            for e in 0..NEXP {
+                if hot.lookup[next_layer][e].is_some() {
+                    need &= !(1u128 << e);
+                }
+            }
+        }
+        if need == 0 {
+            return Ok(());
+        }
+        pf.done.record(stream)?;
+        pf.copy_stream.wait(&pf.done)?;
+        for stack in &next_bank.stacks {
+            pf.copy_stream
+                .memset_zeros(&mut pf.alt_stage.slice_mut(stack.guard.clone()))?;
+            for experts in crate::device::expert_runs(need) {
+                let start = stack.at + experts.start * stack.stride;
+                let end = stack.at + experts.end * stack.stride;
+                let src = model.weights[next_layer]
+                    .packed_span(&model.g, next_bank.dense + start, end - start);
+                pf.copy_stream
+                    .memcpy_htod(src, &mut pf.alt_stage.slice_mut(start..end))?;
+                self.traffic.bytes += (end - start) as u64;
+            }
+        }
+        pf.ready.record(&pf.copy_stream)?;
+        pf.pending = Some((next_layer, need));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -185,7 +433,7 @@ impl Spill {
         rows: ExpertRows,
         first: usize,
     ) -> Result<&'a Buffer<ExpertAddress>> {
-        let bank = self.banks[layer].as_ref().unwrap();
+        let bank = self.banks[layer].clone().unwrap();
         let stride = rows.stride;
         let first = u32::try_from(first)?;
         let count = u32::try_from(rows.tokens)? - first;
@@ -219,6 +467,123 @@ impl Spill {
             .fold(0u128, |all, (i, &word)| {
                 all | (u128::from(word) << (i * 32))
             });
+        if count > 8 {
+            self.consume_prefetched(stream, layer)?;
+        }
+        let mut handled_hot_prefill = false;
+        if let Some(hot) = self.hot.as_mut() {
+            hot.tick += 1;
+            hot.decay_if_needed();
+            let mut in_hot = 0u128;
+            for e in 0..NEXP {
+                if (want & (1u128 << e)) != 0 {
+                    if let Some(s) = hot.lookup[layer][e] {
+                        let si = s as usize;
+                        hot.freq[si] = hot.freq[si].saturating_add(1);
+                        hot.last[si] = hot.tick;
+                        in_hot |= 1u128 << e;
+                    }
+                }
+            }
+            let not_hot = want & !in_hot;
+            if count <= 8 {
+                // Decode / verify path: keep all active experts in the Mode B Zipf hot cache.
+                let mut misses = 0u64;
+                for e in 0..NEXP {
+                    if (not_hot & (1u128 << e)) != 0 {
+                        let victim = hot.pick_victim(layer, want);
+                        let bytes = hot.upload_into_slot(stream, model, &bank, layer, e, victim)?;
+                        self.traffic.bytes += bytes;
+                        misses += 1;
+                    }
+                }
+                let (hot_base_ptr, _hot_borrow) = hot.pool.device_ptr(stream);
+                let hot_base = crate::driver::address(hot_base_ptr);
+                let table: [ExpertAddress; NEXP] = std::array::from_fn(|e| {
+                    if (want & (1u128 << e)) == 0 {
+                        ExpertAddress { gu: 0, down: 0 }
+                    } else {
+                        let si = hot.lookup[layer][e].expect("expert uploaded into hot slot") as usize;
+                        hot.slot_addrs(hot_base, si)
+                    }
+                });
+                stream.memcpy_htod(&table[..], &mut self.table)?;
+                self.traffic.calls += 1;
+                self.traffic.hits += in_hot.count_ones() as u64;
+                self.traffic.misses += misses;
+                if self.traffic.calls % 2000 == 0 {
+                    let tot = self.traffic.hits + self.traffic.misses;
+                    let pct = if tot > 0 { 100.0 * self.traffic.hits as f64 / tot as f64 } else { 0.0 };
+                    eprintln!(
+                        "[expert-spill] Mode B hot cache: calls={} hit_rate={pct:.1}% (hits={} misses={} h2d={:.1} MiB)",
+                        self.traffic.calls,
+                        self.traffic.hits,
+                        self.traffic.misses,
+                        self.traffic.bytes as f64 / (1024.0 * 1024.0),
+                    );
+                }
+                return Ok(&self.table);
+            }
+            // Prefill path (count > 8): serve hot hits from `hot.pool`, upload only `not_hot` to `self.stage`.
+            // Opportunistically warm any still-empty slots during cold start without evicting hot decode slots.
+            let mut stage_need = not_hot;
+            for e in 0..NEXP {
+                if (stage_need & (1u128 << e)) != 0 {
+                    if let Some(free) = hot.owner.iter().position(Option::is_none) {
+                        let bytes = hot.upload_into_slot(stream, model, &bank, layer, e, free)?;
+                        self.traffic.bytes += bytes;
+                        in_hot |= 1u128 << e;
+                        stage_need &= !(1u128 << e);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let previous = if self.layer == Some(layer) { self.loaded } else { 0 };
+            let missing = stage_need & !previous;
+            let loaded = previous | stage_need;
+            if stage_need != 0 && (self.layer != Some(layer) || missing != 0) {
+                self.layer = None;
+                self.loaded = 0;
+                for stack in &bank.stacks {
+                    stream.memset_zeros(&mut self.stage.slice_mut(stack.guard.clone()))?;
+                    for experts in crate::device::expert_runs(missing) {
+                        let start = stack.at + experts.start * stack.stride;
+                        let end = stack.at + experts.end * stack.stride;
+                        let src = model.weights[layer].packed_span(&model.g, bank.dense + start, end - start);
+                        stream.memcpy_htod(src, &mut self.stage.slice_mut(start..end))?;
+                        self.traffic.bytes += (end - start) as u64;
+                    }
+                }
+                self.layer = Some(layer);
+                self.loaded = loaded;
+            }
+            let (hot_base_ptr, _hot_borrow) = hot.pool.device_ptr(stream);
+            let hot_base = crate::driver::address(hot_base_ptr);
+            let (stage_base_ptr, _stage_borrow) = self.stage.device_ptr(stream);
+            let stage_base = crate::driver::address(stage_base_ptr);
+            let table: [ExpertAddress; NEXP] = std::array::from_fn(|e| {
+                if (want & (1u128 << e)) == 0 {
+                    ExpertAddress { gu: 0, down: 0 }
+                } else if let Some(s) = hot.lookup[layer][e] {
+                    hot.slot_addrs(hot_base, s as usize)
+                } else {
+                    ExpertAddress {
+                        gu: stage_base + (bank.stacks[0].at + e * bank.stacks[0].stride) as u64,
+                        down: stage_base + (bank.stacks[1].at + e * bank.stacks[1].stride) as u64,
+                    }
+                }
+            });
+            stream.memcpy_htod(&table[..], &mut self.table)?;
+            self.traffic.calls += 1;
+            self.traffic.hits += (in_hot | (stage_need & previous)).count_ones() as u64;
+            self.traffic.misses += missing.count_ones() as u64;
+            handled_hot_prefill = true;
+        }
+        if handled_hot_prefill {
+            self.kick_prefetch_next(stream, model, layer)?;
+            return Ok(&self.table);
+        }
         let previous = if self.layer == Some(layer) {
             self.loaded
         } else {
@@ -262,6 +627,9 @@ impl Spill {
         self.traffic.calls += 1;
         self.traffic.hits += (want & previous).count_ones() as u64;
         self.traffic.misses += missing.count_ones() as u64;
+        if count > 8 {
+            self.kick_prefetch_next(stream, model, layer)?;
+        }
         Ok(&self.table)
     }
 }
