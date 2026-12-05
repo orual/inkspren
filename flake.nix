@@ -39,13 +39,32 @@
             ROCM_PATH = "${pkgs.rocmPackages.clr}";
           });
       }
-      // lib.optionalAttrs (system == "x86_64-linux") {
+      // lib.optionalAttrs (system == "x86_64-linux") (let
+        # CUDA is unfree; only these shells evaluate it.
+        unfree = import nixpkgs {
+          inherit system;
+          config.allowUnfree = true;
+        };
+        cuda = unfree.cudaPackages_12_9;
+        cudaShell = extra:
+          (pkgs.mkShell.override {stdenv = cuda.backendStdenv;}) {
+            packages = [pkgs.cargo pkgs.rustc pkgs.pkg-config pkgs.python3 cuda.cuda_nvcc cuda.cuda_cudart cuda.cuda_nvrtc] ++ extra;
+            NVCC = "${cuda.cuda_nvcc}/bin/nvcc";
+            # cudarc loads libcuda (NixOS driver path) and libnvrtc at runtime. Set
+            # INK_CUDA_ARCHS (e.g. sm_86) to build for one GPU instead of every supported SM.
+            shellHook = ''
+              export LD_LIBRARY_PATH=/run/opengl-driver/lib:${lib.makeLibraryPath [cuda.cuda_nvrtc cuda.cuda_cudart]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+            '';
+          };
+      in {
+        cuda = cudaShell [];
+        cuda-profile = cudaShell [cuda.nsight_systems cuda.nsight_compute cuda.cuda_cuobjdump cuda.cuda_nvdisasm];
         iq3 = pkgs.mkShell {
           packages = with pkgs.rocmPackages; [pkgs.cargo pkgs.rustc hipcc clr hipblas hipblas-common rocblas];
           ROCM_PATH = "${pkgs.rocmPackages.clr}";
           INK_IQ3_RUNTIME_LIBS = lib.makeLibraryPath [pkgs.stdenv.cc.cc pkgs.rocmPackages.clr];
         };
-      });
+      }));
     formatter = forSystems (_: pkgs: pkgs.alejandra);
   };
 }
