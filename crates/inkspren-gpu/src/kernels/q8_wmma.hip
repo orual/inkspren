@@ -36,6 +36,137 @@ __device__ __forceinline__ void project(
     c.store(y, stride, lane);
     if constexpr (TwoTiles) c2.store(y + 16 * stride, stride, lane);
 }
+
+// Shared-memory staging per 64-column chunk: 2 Q8_0 blocks of the CTA's 64 weight rows and the
+// f32 activations of its 32 tokens, both double-buffered. The 4 warps share one copy of the
+// activations instead of each re-reading them from global memory.
+constexpr uint stage_rows = 64, stage_blocks = 2, stage_cols = stage_blocks * 32;
+constexpr uint stage_bytes = stage_blocks * sizeof(ink_quant::block_q8_0);  // 68
+// 72-float pitch: the 8 token groups of each 16-lane float2 phase hit disjoint bank octets.
+constexpr uint x_pitch = stage_cols + 8, x_rows = 32;
+struct Stage {
+    float x[2][x_rows * x_pitch];
+    uchar w[2][stage_rows * stage_bytes];
+};
+
+__device__ __forceinline__ void async_copy(void *dst, const void *src, uint bytes) {
+#if __CUDA_ARCH__ >= 800
+    const uint d = uint(__cvta_generic_to_shared(dst));
+    if (bytes == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+    else if (bytes == 8) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(d), "l"(src));
+    else asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(d), "l"(src));
+#else
+    if (bytes == 16) *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
+    else if (bytes == 8) *reinterpret_cast<uint2 *>(dst) = *reinterpret_cast<const uint2 *>(src);
+    else *reinterpret_cast<uint *>(dst) = *reinterpret_cast<const uint *>(src);
+#endif
+}
+
+__device__ __forceinline__ void async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template<int N>
+__device__ __forceinline__ void async_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+template<bool TwoTiles>
+__device__ __forceinline__ void stage_chunk(Stage &st, uint buf, const uchar *rows, uint row_bytes,
+                                            uint first_block, uint nblocks, uint unit, const float *x,
+                                            uint stride, bool x_aligned) {
+    const uint bytes = nblocks * sizeof(ink_quant::block_q8_0);
+    const uchar *src = rows + first_block * sizeof(ink_quant::block_q8_0);
+    if (unit >= 4) {
+        const uint units = bytes / unit;
+        for (uint u = threadIdx.x; u < stage_rows * units; u += blockDim.x) {
+            const uint r = u / units, o = u % units;
+            async_copy(st.w[buf] + r * stage_bytes + o * unit, src + ulong(r) * row_bytes + o * unit, unit);
+        }
+    } else {
+        const uint units = bytes / 2;
+        for (uint u = threadIdx.x; u < stage_rows * units; u += blockDim.x) {
+            const uint r = u / units, o = u % units;
+            *reinterpret_cast<unsigned short *>(st.w[buf] + r * stage_bytes + o * 2) =
+                *reinterpret_cast<const unsigned short *>(src + ulong(r) * row_bytes + o * 2);
+        }
+    }
+    // Activations: tokens x (nblocks * 32) floats, 16 B per copy (stride and in_off are 4-aligned).
+    constexpr uint tokens = TwoTiles ? 32 : 16;
+    const uint quads = nblocks * 8;
+    const float *xs = x + first_block * 32;
+    if (x_aligned) {
+        for (uint u = threadIdx.x; u < tokens * quads; u += blockDim.x) {
+            const uint t = u / quads, q = u % quads;
+            async_copy(&st.x[buf][t * x_pitch + 4 * q], xs + ulong(t) * stride + 4 * q, 16);
+        }
+    } else {
+        const uint cols = nblocks * 32;
+        for (uint u = threadIdx.x; u < tokens * cols; u += blockDim.x) {
+            const uint t = u / cols, c = u % cols;
+            async_copy(&st.x[buf][t * x_pitch + c], xs + ulong(t) * stride + c, 4);
+        }
+    }
+}
+
+// Same tile, K order and arithmetic as `project<TwoTiles>` above: weights and activations come from
+// double-buffered shared-memory stages filled by coalesced async copies.
+template<bool TwoTiles>
+__device__ __forceinline__ void project_staged(const Seg &s, const uint stride, const uint block_row,
+                                              const uint token, const uint lane_id, const uchar *base,
+                                              float *A, Stage &st) {
+    using Block = ink_quant::block_q8_0;
+    const Lane lane(lane_id);
+    const uint warp_row = threadIdx.x / 32 * 16;
+    const uchar *rows = base + ulong(block_row) * s.row_bytes;
+    const float *x = A + token * stride + s.in_off;
+    const uint nb = s.K / 32, chunks = (nb + stage_blocks - 1) / stage_blocks;
+    // Chunk starts are multiples of 68 B; a 1-block tail is 34 B.
+    const ulong align = reinterpret_cast<ulong>(rows) | s.row_bytes
+        | (nb % stage_blocks ? sizeof(Block) : stage_bytes);
+    const uint unit = (align & 15) == 0 ? 16 : (align & 7) == 0 ? 8 : (align & 3) == 0 ? 4 : 2;
+    const bool x_aligned = ((reinterpret_cast<ulong>(x) | ulong(stride) * sizeof(float)) & 15) == 0;
+    Tile c, c2;
+    stage_chunk<TwoTiles>(st, 0, rows, s.row_bytes, 0, min(stage_blocks, nb), unit, x, stride, x_aligned);
+    async_commit();
+    for (uint ch = 0; ch < chunks; ++ch) {
+        if (ch + 1 < chunks) {
+            const uint first = (ch + 1) * stage_blocks;
+            stage_chunk<TwoTiles>(st, (ch + 1) & 1, rows, s.row_bytes, first, min(stage_blocks, nb - first),
+                                  unit, x, stride, x_aligned);
+            async_commit();
+            async_wait<1>();
+        } else {
+            async_wait<0>();
+        }
+        __syncthreads();
+        const uint buf = ch & 1;
+        const auto *w0 = reinterpret_cast<const Block *>(st.w[buf] + (warp_row + lane.group) * stage_bytes);
+        const auto *w1 = reinterpret_cast<const Block *>(st.w[buf] + (warp_row + lane.group + 8) * stage_bytes);
+        const float *xl = st.x[buf] + lane.group * x_pitch + lane.pair_k;
+        const uint count = min(stage_blocks, nb - ch * stage_blocks);
+        for (uint b = 0; b < count; ++b, ++w0, ++w1) {
+            const float d0 = __half2float(w0->d), d1 = __half2float(w1->d);
+#pragma unroll
+            for (uint j = 0; j < 32; j += 16) {
+                const uint i = j + lane.pair_k;
+                const Weights w{dequant_pair(*w0, i, d0), dequant_pair(*w1, i, d1),
+                                dequant_pair(*w0, i + 8, d0), dequant_pair(*w1, i + 8, d1)};
+                const float *lo = xl + b * 32 + j, *hi = lo + 8 * x_pitch;
+                c.add(w, lo, hi);
+                if constexpr (TwoTiles) c2.add(w, lo + 16 * x_pitch, hi + 16 * x_pitch);
+            }
+        }
+        __syncthreads();
+    }
+    float *y = A + token * stride + s.out_off + block_row + warp_row;
+    c.store(y, stride, lane);
+    if constexpr (TwoTiles) c2.store(y + 16 * stride, stride, lane);
+}
 #else
 // LDS-tiled INT8 WMMA (wmma_i32_16x16x16_iu8) for Q8_0 dense prefill projections on RDNA4.
 // Each 128-thread CTA (4 waves) computes 64 output rows x NT*16 tokens (NT in 1..4, up to 64
@@ -274,9 +405,11 @@ INK_KERNEL(k_mv_q8_wmma) {
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
     const uint lane = threadIdx.x % 32;
 #if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
-    const uint token = blockIdx.y * 32;
-    if (token + 32 <= batch.tokens) project<true>(s, args.tstride, row0, token, lane, base, A);
-    else project<false>(s, args.tstride, row0, token, lane, base, A);
+    (void)row0;
+    __shared__ __align__(16) Stage stage;
+    const uint token = blockIdx.y * 32, block_row = (blockIdx.x - s.tg_start) * 64;
+    if (token + 32 <= batch.tokens) project_staged<true>(s, args.tstride, block_row, token, lane, base, A, stage);
+    else project_staged<false>(s, args.tstride, block_row, token, lane, base, A, stage);
 #else
     __shared__ Q8WmmaShared sh;
     const uint token = blockIdx.y * 64u;

@@ -7,7 +7,9 @@
 
 namespace native_q8 {
 #define k_mv_q8_wmma native_q8_projection
+#define k_quant_x_q8 native_q8_quantize
 #include "q8_wmma.hip"
+#undef k_quant_x_q8
 #undef k_mv_q8_wmma
 }
 namespace native_qk {
@@ -18,7 +20,9 @@ namespace native_qk {
 #define INK_CUDA_DENSE_GFX12_LAYOUT
 namespace reference_q8 {
 #define k_mv_q8_wmma adapter_q8_projection
+#define k_quant_x_q8 adapter_q8_quantize
 #include "q8_wmma.hip"
+#undef k_quant_x_q8
 #undef k_mv_q8_wmma
 }
 namespace reference_qk {
@@ -107,6 +111,7 @@ ArgPack packed_args(uint weight_type, uint block_bytes, uint count, uint weight_
         s.in_off = In;
         s.out_off = Out + 64*i;
         s.weight_src = weight_src;
+        s.in2_off = -1; // no pre-quantized activations, as the scheduler sets for plain projections
     }
     ArgPack packed{};
     std::memcpy(packed.bytes, &a, sizeof(a));

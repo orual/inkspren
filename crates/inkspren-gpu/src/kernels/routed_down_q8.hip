@@ -104,12 +104,192 @@ __device__ __forceinline__ void project_cuda(const uint8_t *stack, const ExpertA
 }
 #endif
 
+#if defined(INK_CUDA_ROUTED_S8)
+__device__ __forceinline__ void async_copy(void *dst, const void *src, uint32_t bytes) {
+#if __CUDA_ARCH__ >= 800
+    const uint32_t d = uint32_t(__cvta_generic_to_shared(dst));
+    if (bytes == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+    else if (bytes == 8) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(d), "l"(src));
+    else asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(d), "l"(src));
+#else
+    if (bytes == 16) *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
+    else if (bytes == 8) *reinterpret_cast<uint2 *>(dst) = *reinterpret_cast<const uint2 *>(src);
+    else *reinterpret_cast<uint32_t *>(dst) = *reinterpret_cast<const uint32_t *>(src);
+#endif
+}
+
+__device__ __forceinline__ void async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void async_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+__device__ __forceinline__ uint32_t copy_unit(unsigned long align) {
+    return (align & 15) == 0 ? 16 : (align & 7) == 0 ? 8 : (align & 3) == 0 ? 4 : 2;
+}
+
+// 128-column K chunks (4 Q8 groups) of the CTA's 64 down rows and of up to 32 activation columns.
+constexpr uint32_t chunk_groups = 4, chunk_cols = chunk_groups * q8_group_width;
+constexpr uint32_t stage_rows = waves * matrix_width;
+static_assert(q8_groups % chunk_groups == 0);
+template <Down F> constexpr uint32_t chunk_bytes = chunk_cols / down_block_cols<F> * down_block_bytes<F>;
+struct DownStage {
+    uint8_t w[2][stage_rows * 72];               // max chunk_bytes (nvfp4 / iq4_nl)
+    Q8Group x[2][2 * matrix_width][chunk_groups];
+};
+
+template <Down F, uint32_t NTiles>
+__device__ __forceinline__ void stage_down(DownStage &st, uint32_t buf, const uint8_t *rows, uint32_t wunit,
+    const Q8Group *q8, const uint32_t *cols, uint32_t xunit, uint32_t chunk) {
+    constexpr uint32_t bytes = chunk_bytes<F>;
+    static_assert(bytes <= 72);
+    const uint8_t *src = rows + chunk * bytes;
+    if (wunit >= 4) {
+        const uint32_t units = bytes / wunit;
+        for (uint32_t u = threadIdx.x; u < stage_rows * units; u += blockDim.x) {
+            const uint32_t r = u / units, o = u % units;
+            async_copy(st.w[buf] + r * bytes + o * wunit, src + r * down_row_bytes<F> + o * wunit, wunit);
+        }
+    } else {
+        constexpr uint32_t units = bytes / 2;
+        for (uint32_t u = threadIdx.x; u < stage_rows * units; u += blockDim.x) {
+            const uint32_t r = u / units, o = u % units;
+            *reinterpret_cast<uint16_t *>(st.w[buf] + r * bytes + o * 2) =
+                *reinterpret_cast<const uint16_t *>(src + r * down_row_bytes<F> + o * 2);
+        }
+    }
+    constexpr uint32_t col_bytes = chunk_groups * sizeof(Q8Group);  // 144
+    const uint32_t units = col_bytes / xunit;
+    for (uint32_t u = threadIdx.x; u < NTiles * matrix_width * units; u += blockDim.x) {
+        const uint32_t c = u / units, o = u % units;
+        uint8_t *d = reinterpret_cast<uint8_t *>(&st.x[buf][c][0]) + o * xunit;
+        if (cols[c] != ~0u)
+            async_copy(d, reinterpret_cast<const uint8_t *>(q8 + cols[c] * q8_groups + chunk * chunk_groups) + o * xunit, xunit);
+        else
+            for (uint32_t i = 0; i < xunit; i += 4) *reinterpret_cast<uint32_t *>(d + i) = 0;
+    }
+}
+
+// One shared stage and column list per CTA, shared by the 1- and 2-tile variants.
+struct DownShared {
+    DownStage stage;
+    uint32_t cols[2 * matrix_width];
+};
+__device__ __forceinline__ DownShared &down_shared() {
+    __shared__ __align__(16) DownShared shared;
+    return shared;
+}
+
+// Same tile, K order and arithmetic as `project_cuda`, with weights and Q8 activations streamed into
+// a double-buffered shared stage by coalesced async copies.
+template <Down F, bool Indirect, uint32_t NTiles>
+__device__ __forceinline__ void project_cuda_staged(const uint8_t *stack, const ExpertAddress *addresses,
+    const Q8Group *q8, float *out, const uint32_t *perm, const Tile (&tiles)[NTiles]) {
+    DownStage &st = down_shared().stage;
+    uint32_t *cols = down_shared().cols;
+    constexpr uint32_t bytes = down_block_bytes<F>;
+    constexpr bool block_scale = F != Down::nvfp4;
+    constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
+    const ink_routed_s8::Layout lane{threadIdx.x & 31};
+    const uint32_t block_row = blockIdx.x * stage_rows;
+    const uint32_t warp_row = (threadIdx.x / 32) * matrix_width;
+    const auto *base = Indirect
+        ? reinterpret_cast<const uint8_t *>(addresses[tiles[0].expert].down)
+        : stack + tiles[0].expert * width * down_row_bytes<F>;
+    if (threadIdx.x < NTiles * matrix_width) {
+        const uint32_t t = threadIdx.x / matrix_width, col = threadIdx.x % matrix_width;
+        cols[threadIdx.x] = ink_routed_s8::active_column<NTiles>(tiles[t].count, col)
+            ? perm[tiles[t].first + col] : ~0u;
+    }
+    __syncthreads();
+    F32x8 values[NTiles]{};
+    if (base) {
+        const uint8_t *rows = base + block_row * down_row_bytes<F>;
+        const uint32_t wunit = copy_unit(reinterpret_cast<unsigned long>(rows) | down_row_bytes<F> | chunk_bytes<F>);
+        const uint32_t xunit = copy_unit(reinterpret_cast<unsigned long>(q8) | (q8_groups * sizeof(Q8Group)) | 144);
+        constexpr uint32_t chunks = q8_groups / chunk_groups;
+        stage_down<F, NTiles>(st, 0, rows, wunit, q8, cols, xunit < 4 ? 4 : xunit, 0);
+        async_commit();
+        for (uint32_t ch = 0; ch < chunks; ++ch) {
+            if (ch + 1 < chunks) {
+                stage_down<F, NTiles>(st, (ch + 1) & 1, rows, wunit, q8, cols, xunit < 4 ? 4 : xunit, ch + 1);
+                async_commit();
+                async_wait<1>();
+            } else {
+                async_wait<0>();
+            }
+            __syncthreads();
+            const uint32_t buf = ch & 1;
+            const uint8_t *wrow[2]{st.w[buf] + (warp_row + lane.row(0)) * chunk_bytes<F>,
+                                   st.w[buf] + (warp_row + lane.row(1)) * chunk_bytes<F>};
+            #pragma unroll
+            for (uint32_t kl = 0; kl < chunk_groups; ++kl) {
+                const uint32_t k = ch * chunk_groups + kl;
+                const uint8_t *blocks[2]{wrow[0] + (kl / groups_per_block) * bytes,
+                                         wrow[1] + (kl / groups_per_block) * bytes};
+                constexpr uint32_t steps = block_scale ? 2 : 1;
+                #pragma unroll
+                for (uint32_t first = 0; first < 2; first += steps) {
+                    I32x8 dots[NTiles]{};
+                    #pragma unroll
+                    for (uint32_t step = first; step < first + steps; ++step) {
+                        const uint32_t xword = 4 * step + lane.k_word();
+                        const uint32_t wword = (k % groups_per_block) * 8 + xword;
+                        const uint32_t a0 = down_q8_word<F>(blocks[0], wword);
+                        const uint32_t a1 = down_q8_word<F>(blocks[1], wword);
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NTiles; ++t) {
+                            const uint32_t b0 = st.x[buf][t * matrix_width + lane.b_column(0)][kl].q[xword];
+                            const uint32_t b1 = st.x[buf][t * matrix_width + lane.b_column(1)][kl].q[xword];
+                            ink_routed_s8::accumulate(a0, a1, b0, b1, dots[t]);
+                        }
+                    }
+                    const uint32_t sub = (k % 2) * 2 + first;
+                    float dw[2];
+                    #pragma unroll
+                    for (uint32_t r = 0; r < 2; ++r) {
+                        dw[r] = block_scale ? __half2float(__ushort_as_half(uint16_t(le16(blocks[r]))))
+                                            : nvfp4_scale(blocks[r][sub]);
+                    }
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NTiles; ++t) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            const float d = st.x[buf][t * matrix_width + lane.c_column(i)][kl].d;
+                            values[t][i] += (float(dots[t][i]) * dw[lane.c_row_half(i)]) * d;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (uint32_t t = 0; t < NTiles; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t c = cols[t * matrix_width + lane.c_column(i)];
+            if (c != ~0u)
+                out[c * width + block_row + warp_row + lane.c_row(i)] = base ? values[t][i] : __int_as_float(0x7fc00000);
+        }
+    }
+    __syncthreads(); // the next tile rewrites `cols` and the stage
+}
+#endif
+
 template <Down F, bool Indirect>
 __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddress *addresses,
     const Q8Group *q8, float *out, const uint32_t *perm, Tile tile) {
 #if defined(INK_CUDA_ROUTED_S8)
     const Tile tiles[1]{tile};
-    project_cuda<F, Indirect>(stack, addresses, q8, out, perm, tiles);
+    project_cuda_staged<F, Indirect>(stack, addresses, q8, out, perm, tiles);
 #else
     const uint32_t lane = threadIdx.x % 32;
     const uint32_t column = lane % matrix_width;
@@ -178,17 +358,17 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
     (void)staged;
     if constexpr (NT == 2) {
         const Tile tiles[2]{matrix[base_tile], matrix[base_tile + 1]};
-        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, tiles);
+        project_cuda_staged<F, Indirect>(stack, addresses, q8, out, perm, tiles);
     } else if constexpr (NT == 3) {
         const Tile pair[2]{matrix[base_tile], matrix[base_tile + 1]};
-        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, pair);
+        project_cuda_staged<F, Indirect>(stack, addresses, q8, out, perm, pair);
         const Tile rem[1]{matrix[base_tile + 2]};
-        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, rem);
+        project_cuda_staged<F, Indirect>(stack, addresses, q8, out, perm, rem);
     } else {
         const Tile pair0[2]{matrix[base_tile], matrix[base_tile + 1]};
-        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, pair0);
+        project_cuda_staged<F, Indirect>(stack, addresses, q8, out, perm, pair0);
         const Tile pair1[2]{matrix[base_tile + 2], matrix[base_tile + 3]};
-        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, pair1);
+        project_cuda_staged<F, Indirect>(stack, addresses, q8, out, perm, pair1);
     }
 #else
     static_assert(NT >= 2 && NT <= 4 && q8_groups % 4 == 0);

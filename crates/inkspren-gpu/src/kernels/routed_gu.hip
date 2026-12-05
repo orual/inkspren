@@ -778,6 +778,201 @@ __device__ __forceinline__ void tensor_gu_q8_cuda(const uint8_t *stack, const Ex
 }
 #endif
 
+#if defined(INK_CUDA_ROUTED_S8)
+__device__ __forceinline__ void gu_async4(void *dst, const void *src) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+                 :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+#else
+    *reinterpret_cast<uint32_t *>(dst) = *reinterpret_cast<const uint32_t *>(src);
+#endif
+}
+
+__device__ __forceinline__ void gu_async16(void *dst, const void *src) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+#else
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
+#endif
+}
+
+__device__ __forceinline__ void gu_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void gu_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+// Per 256-column super-block: the CTA's 64 gate + 64 up rows and up to 2 tiles' activation groups.
+// IQ blocks are 2-byte aligned (98 / 82 / 74 / 66 / 50 B), so each row copies the 4-byte-aligned
+// window around its block and records the block's offset inside the slot.
+constexpr uint32_t gu_stage_rows = 2 * waves * tensor_width;  // 128
+constexpr uint32_t gu_slot = 104;                             // >= 98 + 3 rounded up to 4 B words
+struct GuStageCuda {
+    uint8_t w[2][gu_stage_rows][gu_slot];
+    Q8Group x[2][2][groups_per_block][tensor_width];
+    uint32_t rows[2 * tensor_width];
+};
+__device__ __forceinline__ GuStageCuda &gu_stage_cuda() {
+    __shared__ __align__(16) GuStageCuda stage;
+    return stage;
+}
+
+template <Format F, uint32_t NTiles>
+__device__ __forceinline__ void gu_stage(GuStageCuda &st, uint32_t buf, const uint8_t *base, uint32_t output,
+    uint32_t b, const Q8Group *quant) {
+    static_assert(block_bytes<F> + 6 <= gu_slot);
+    const uint8_t *lo = base, *hi = base + expert_bytes<F>;
+    constexpr uint32_t words = (gu_slot) / 4;
+    for (uint32_t u = threadIdx.x; u < gu_stage_rows * words; u += blockDim.x) {
+        const uint32_t r = u / words, o = u % words;
+        const uint32_t row = r < gu_stage_rows / 2 ? output + r : hidden + output + (r - gu_stage_rows / 2);
+        const uint8_t *block = base + row * row_bytes<F> + b * block_bytes<F>;
+        const uint8_t *window = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(block) & ~uintptr_t(3));
+        const uint8_t *src = window + 4 * o;
+        if (src >= block + block_bytes<F>) continue;  // past this block's last word
+        uint8_t *dst = st.w[buf][r] + 4 * o;
+        if (src >= lo && src + 4 <= hi) {
+            gu_async4(dst, src);
+        } else {
+            for (uint32_t i = 0; i < 4; ++i)
+                dst[i] = src + i >= lo && src + i < hi ? src[i] : 0;
+        }
+    }
+    // Activations: per column, 8 consecutive Q8Groups (72 words) into x[t][g][col].
+    constexpr uint32_t qwords = sizeof(Q8Group) / 4, col_words = groups_per_block * qwords;
+    for (uint32_t u = threadIdx.x; u < NTiles * tensor_width * col_words; u += blockDim.x) {
+        const uint32_t c = u / col_words, w = u % col_words;
+        const uint32_t t = c / tensor_width, col = c % tensor_width, g = w / qwords, within = w % qwords;
+        uint32_t *d = reinterpret_cast<uint32_t *>(&st.x[buf][t][g][col]) + within;
+        const uint32_t row = st.rows[c];
+        if (row != ~0u)
+            gu_async4(d, reinterpret_cast<const uint32_t *>(quant + row * q8_groups + b * groups_per_block) + w);
+        else
+            *d = 0;
+    }
+}
+
+// Same tile, K order and arithmetic as `tensor_gu_q8_cuda`, with IQ weights and Q8 activations
+// streamed into a double-buffered shared stage by async copies.
+template <Format F, bool Indirect, uint32_t NTiles>
+__device__ __forceinline__ void tensor_gu_q8_cuda_staged(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
+    Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    constexpr bool iq3 = F == Format::iq3_xxs;
+    GuStageCuda &st = gu_stage_cuda();
+    const ink_routed_s8::Layout lane{threadIdx.x & 31};
+    const uint32_t block_output = blockIdx.x * waves * tensor_width;
+    const uint32_t warp_row = (threadIdx.x / 32) * tensor_width;
+    const uint32_t output = block_output + warp_row;
+    const auto base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
+    if (threadIdx.x < NTiles * tensor_width) {
+        const uint32_t c = threadIdx.x;
+        st.rows[c] = ink_routed_s8::active_column<NTiles>(tile.count, c % tensor_width)
+            ? perm[tile.first + c] / slots - first : ~0u;
+    }
+    __syncthreads();
+    F32x8 gate[NTiles]{}, up[NTiles]{};
+    if (base) {
+        const uint8_t *wbase = reinterpret_cast<const uint8_t *>(base);
+        constexpr uint32_t blocks = width / block_cols;
+        gu_stage<F, NTiles>(st, 0, wbase, block_output, 0, quant);
+        gu_commit();
+        for (uint32_t b = 0; b < blocks; ++b) {
+            if (b + 1 < blocks) {
+                gu_stage<F, NTiles>(st, (b + 1) & 1, wbase, block_output, b + 1, quant);
+                gu_commit();
+                gu_wait<1>();
+            } else {
+                gu_wait<0>();
+            }
+            __syncthreads();
+            const uint32_t buf = b & 1;
+            const uint8_t *wg[2], *wu[2];
+            #pragma unroll
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t r = warp_row + lane.row(h);
+                const uintptr_t gblock = reinterpret_cast<uintptr_t>(wbase + (output + lane.row(h)) * row_bytes<F> + b * block_bytes<F>);
+                const uintptr_t ublock = gblock + hidden * row_bytes<F>;
+                wg[h] = st.w[buf][r] + (gblock & 3);
+                wu[h] = st.w[buf][gu_stage_rows / 2 + r] + (ublock & 3);
+            }
+            const float dg[2]{__half2float(__ushort_as_half(uint16_t(le16(wg[0])))),
+                              __half2float(__ushort_as_half(uint16_t(le16(wg[1]))))};
+            const float du[2]{__half2float(__ushort_as_half(uint16_t(le16(wu[0])))),
+                              __half2float(__ushort_as_half(uint16_t(le16(wu[1]))))};
+            for (uint32_t g = 0; g < groups_per_block; ++g) {
+                const uint32_t mg[2]{iq3 ? le32(wg[0] + 66 + 4 * g) : 0,
+                                     iq3 ? le32(wg[1] + 66 + 4 * g) : 0};
+                const uint32_t mu[2]{iq3 ? le32(wu[0] + 66 + 4 * g) : 0,
+                                     iq3 ? le32(wu[1] + 66 + 4 * g) : 0};
+                constexpr uint32_t steps = iq2_q8_scale_cols<F> == 16 && !iq3 ? 1 : 2;
+                #pragma unroll
+                for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
+                    I32x8 ng[NTiles]{}, nu[NTiles]{};
+                    #pragma unroll
+                    for (uint32_t step = first_step; step < first_step + steps; ++step) {
+                        const uint32_t word = lane.k_word();
+                        const uint32_t octet = word / 2 + 2 * step;
+                        const uint32_t a0g = quant_words<F>(wg[0], g, octet, mg[0])[word % 2];
+                        const uint32_t a1g = quant_words<F>(wg[1], g, octet, mg[1])[word % 2];
+                        const uint32_t a0u = quant_words<F>(wu[0], g, octet, mu[0])[word % 2];
+                        const uint32_t a1u = quant_words<F>(wu[1], g, octet, mu[1])[word % 2];
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NTiles; ++t) {
+                            const auto *x = st.x[buf][t][g];
+                            const uint32_t b0 = x[lane.b_column(0)].q[4 * step + word];
+                            const uint32_t b1 = x[lane.b_column(1)].q[4 * step + word];
+                            ink_routed_s8::accumulate(a0g, a1g, b0, b1, ng[t]);
+                            ink_routed_s8::accumulate(a0u, a1u, b0, b1, nu[t]);
+                        }
+                    }
+                    const uint32_t octet = g * 4 + 2 * first_step;
+                    float sg[2], su[2];
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 2; ++j) {
+                        sg[j] = quant_scale<F>(wg[j], octet, mg[j], dg[j]);
+                        su[j] = quant_scale<F>(wu[j], octet, mu[j], du[j]);
+                    }
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NTiles; ++t) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            const uint32_t j = lane.c_row_half(i);
+                            const float d = st.x[buf][t][g][lane.c_column(i)].d;
+                            gate[t][i] = fmaf(sg[j] * d, float(ng[t][i]), gate[t][i]);
+                            up[t][i] = fmaf(su[j] * d, float(nu[t][i]), up[t][i]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const float scale = scales ? scales[tile.expert] : 1.0f;
+    #pragma unroll
+    for (uint32_t t = 0; t < NTiles; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t col = lane.c_column(i);
+            if (ink_routed_s8::active_column<NTiles>(tile.count, col)) {
+                const uint32_t assignment = perm[tile.first + t * tensor_width + col];
+                act[assignment * hidden + output + lane.c_row(i)] = base
+                    ? situ(gate[t][i], up[t][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+            }
+        }
+    }
+    __syncthreads(); // the next tile rewrites `rows` and the stage
+}
+#endif
+
 template <Format F, bool Indirect>
 __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
@@ -785,8 +980,9 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
     Q8Group (&staged)[groups_per_block][tensor_width], const CodebookLds<F> &cb) {
 #if defined(INK_CUDA_ROUTED_S8)
     (void)cb;
-    tensor_gu_q8_cuda<F, Indirect, 1>(stack, addresses, scales, quant, act, perm, tile,
-        first, beta, lbeta, inv_beta, inv_lbeta, &staged);
+    (void)staged;
+    tensor_gu_q8_cuda_staged<F, Indirect, 1>(stack, addresses, scales, quant, act, perm, tile,
+        first, beta, lbeta, inv_beta, inv_lbeta);
 #else
     constexpr bool iq3 = F == Format::iq3_xxs;
     const uint32_t lane = threadIdx.x & 31;
@@ -861,16 +1057,15 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
 #if defined(INK_CUDA_ROUTED_S8)
     (void)staged;
     (void)cb;
-    __shared__ Q8Group cuda_staged[2][groups_per_block][tensor_width];
     if constexpr (NT == 2) {
-        tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
-            first, beta, lbeta, inv_beta, inv_lbeta, cuda_staged);
+        tensor_gu_q8_cuda_staged<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
+            first, beta, lbeta, inv_beta, inv_lbeta);
     } else {
-        tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
-            first, beta, lbeta, inv_beta, inv_lbeta, cuda_staged);
+        tensor_gu_q8_cuda_staged<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
+            first, beta, lbeta, inv_beta, inv_lbeta);
         Tile t2{tile.expert, tile.first + 2u * tensor_width, tensor_width};
-        tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, t2,
-            first, beta, lbeta, inv_beta, inv_lbeta, cuda_staged);
+        tensor_gu_q8_cuda_staged<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, t2,
+            first, beta, lbeta, inv_beta, inv_lbeta);
     }
 #else
     static_assert(NT == 2 || NT == 4);

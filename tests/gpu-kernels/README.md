@@ -3,12 +3,12 @@
 Compile these binaries from the repository root and run them on a matching GPU. To test the 8-bit encoded KV cache path as well, compile a second binary with `-DINK_KV8` and a different output path.
 
 ```sh
-nvcc -arch=sm_75 -std=c++17 -O3 --fmad=false -Isrc/gpu/kernels \
+nvcc -arch=sm_75 -std=c++17 -O3 --fmad=false -Icrates/inkspren-gpu/src/kernels \
   tests/gpu-kernels/oracle.cu -o /tmp/ink-gpu-oracle-t4
-nvcc -arch=sm_89 -std=c++17 -O3 --fmad=false -Isrc/gpu/kernels \
+nvcc -arch=sm_89 -std=c++17 -O3 --fmad=false -Icrates/inkspren-gpu/src/kernels \
   tests/gpu-kernels/oracle.cu -o /tmp/ink-gpu-oracle-l4
 hipcc --offload-arch=gfx1201 -mno-wavefrontsize64 -x hip -std=c++17 \
-  -O3 -ffp-contract=off -Wall -Wextra -Werror -Isrc/gpu/kernels \
+  -O3 -ffp-contract=off -Wall -Wextra -Werror -Icrates/inkspren-gpu/src/kernels \
   tests/gpu-kernels/oracle.cu -o /tmp/ink-gpu-oracle-rocm
 ```
 

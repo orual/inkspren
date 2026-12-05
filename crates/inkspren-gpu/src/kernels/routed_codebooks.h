@@ -30,7 +30,9 @@ SOFTWARE.
 namespace ink_routed_gu {
 
 #if defined(__CUDACC__)
-#define INK_CODEBOOK __device__ __constant__
+// Global (read-only, L1-cached) rather than __constant__: lanes look up divergent codebook
+// entries, and the constant cache serializes every distinct address within a warp.
+#define INK_CODEBOOK __device__ const
 #elif defined(__HIPCC__)
 #define INK_CODEBOOK __device__ const
 #else

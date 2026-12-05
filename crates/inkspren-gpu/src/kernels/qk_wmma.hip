@@ -202,11 +202,114 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
 #endif
 
 #if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+// Shared-memory weight staging: the block's 64 rows of one 256-column super-block per stage, each
+// row slot padded to 16 bytes so in-block field alignment is at least what it was in global memory.
+constexpr uint stage_rows = 64, stage_slot_max = 224;  // block_q6_K (210 B) rounded up to 16
+using Stage = uchar[2][stage_rows * stage_slot_max];
+
+template<class Block> constexpr uint stage_slot = (sizeof(Block) + 15) / 16 * 16;
+
+__device__ __forceinline__ void async_copy(void *dst, const void *src, uint bytes) {
+#if __CUDA_ARCH__ >= 800
+    const uint d = uint(__cvta_generic_to_shared(dst));
+    if (bytes == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+    else if (bytes == 8) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(d), "l"(src));
+    else asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(d), "l"(src));
+#else
+    if (bytes == 16) *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
+    else if (bytes == 8) *reinterpret_cast<uint2 *>(dst) = *reinterpret_cast<const uint2 *>(src);
+    else *reinterpret_cast<uint *>(dst) = *reinterpret_cast<const uint *>(src);
+#endif
+}
+
+__device__ __forceinline__ void async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template<int N>
+__device__ __forceinline__ void async_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
 template<class Block>
-__device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, uint token,
-                                       uint lane, uint tokens, const uchar *base, float *A) {
-    if (token + 32 <= tokens) project<true, Block>(s, stride, row0, token, lane, base, A);
-    else project<false, Block>(s, stride, row0, token, lane, base, A);
+__device__ __forceinline__ void stage_weights(uchar *dst, const uchar *rows, uint row_bytes, uint b, uint unit) {
+    constexpr uint bytes = sizeof(Block), slot = stage_slot<Block>;
+    if (unit >= 4) {
+        const uint units = bytes / unit;
+        for (uint u = threadIdx.x; u < stage_rows * units; u += blockDim.x) {
+            const uint r = u / units, o = u % units;
+            async_copy(dst + r * slot + o * unit, rows + ulong(r) * row_bytes + b * bytes + o * unit, unit);
+        }
+    } else {
+        const uint units = bytes / 2;
+        for (uint u = threadIdx.x; u < stage_rows * units; u += blockDim.x) {
+            const uint r = u / units, o = u % units;
+            *reinterpret_cast<unsigned short *>(dst + r * slot + o * 2) =
+                *reinterpret_cast<const unsigned short *>(rows + ulong(r) * row_bytes + b * bytes + o * 2);
+        }
+    }
+}
+
+// Same tile, K order and arithmetic as `project<TwoTiles>` above, with weights read from a
+// double-buffered shared-memory stage filled by coalesced async copies instead of per-lane bytes.
+template<bool TwoTiles, class Block>
+__device__ __forceinline__ void project_staged(const Seg &s, uint stride, uint block_row, uint token,
+                                              uint lane_id, const uchar *base, float *A, Stage &stage) {
+    constexpr uint slot = stage_slot<Block>;
+    static_assert(slot <= stage_slot_max);
+    const Lane lane(lane_id);
+    const uint warp_row = threadIdx.x / 32 * 16;
+    const uchar *rows = base + ulong(block_row) * s.row_bytes;
+    const ulong align = reinterpret_cast<ulong>(rows) | s.row_bytes | sizeof(Block);
+    const uint unit = (align & 15) == 0 ? 16 : (align & 7) == 0 ? 8 : (align & 3) == 0 ? 4 : 2;
+    const float *x = A + (token + lane.group) * stride + s.in_off + lane.pair_k;
+    const uint blocks = s.K / 256;
+    Tile c, c2;
+    stage_weights<Block>(stage[0], rows, s.row_bytes, 0, unit);
+    async_commit();
+    for (uint b = 0; b < blocks; ++b) {
+        if (b + 1 < blocks) {
+            stage_weights<Block>(stage[(b + 1) & 1], rows, s.row_bytes, b + 1, unit);
+            async_commit();
+            async_wait<1>();
+        } else {
+            async_wait<0>();
+        }
+        __syncthreads();
+        const auto *w0 = reinterpret_cast<const Block *>(stage[b & 1] + (warp_row + lane.group) * slot);
+        const auto *w1 = reinterpret_cast<const Block *>(stage[b & 1] + (warp_row + lane.group + 8) * slot);
+        const uint k = b * 256;
+        const float d0 = __half2float(w0->d), d1 = __half2float(w1->d);
+        float dm0 = 0, dm1 = 0;
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) {
+            dm0 = __half2float(w0->dmin);
+            dm1 = __half2float(w1->dmin);
+        }
+#pragma unroll 1
+        for (uint i = 0; i < 16; ++i) {
+            const uint f = lane.pair_k;
+            const Weights w{dequant_pair(*w0, i, f, d0, dm0), dequant_pair(*w1, i, f, d1, dm1),
+                            dequant_pair(*w0, i, f + 8, d0, dm0), dequant_pair(*w1, i, f + 8, d1, dm1)};
+            const float *lo = x + k + i * 16, *hi = lo + 8 * stride;
+            c.add(w, lo, hi);
+            if constexpr (TwoTiles) c2.add(w, lo + 16 * stride, hi + 16 * stride);
+        }
+        __syncthreads();
+    }
+    float *y = A + token * stride + s.out_off + block_row + warp_row;
+    c.store(y, stride, lane);
+    if constexpr (TwoTiles) c2.store(y + 16 * stride, stride, lane);
+}
+
+template<class Block>
+__device__ __forceinline__ void project(const Seg &s, uint stride, uint block_row, uint token,
+                                       uint lane, uint tokens, const uchar *base, float *A, Stage &stage) {
+    if (token + 32 <= tokens) project_staged<true, Block>(s, stride, block_row, token, lane, base, A, stage);
+    else project_staged<false, Block>(s, stride, block_row, token, lane, base, A, stage);
 }
 #endif
 } // namespace
@@ -222,12 +325,14 @@ INK_KERNEL(k_mv_qk_wmma) {
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
     const uint lane = threadIdx.x % 32;
 #if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
-    const uint token = blockIdx.y * 32;
-    if (s.wtype == 12) project<ink_quant::block_q4_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
-    else if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
-    else if (s.wtype == 18) project<ink_quant::block_iq3_xxs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
-    else if (s.wtype == 23) project<ink_quant::block_iq4_xs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
-    else project<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
+    (void)row0;
+    __shared__ __align__(16) Stage stage;
+    const uint token = blockIdx.y * 32, block_row = (blockIdx.x - s.tg_start) * 64;
+    if (s.wtype == 12) project<ink_quant::block_q4_K>(s, args.tstride, block_row, token, lane, batch.tokens, base, A, stage);
+    else if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, block_row, token, lane, batch.tokens, base, A, stage);
+    else if (s.wtype == 18) project<ink_quant::block_iq3_xxs>(s, args.tstride, block_row, token, lane, batch.tokens, base, A, stage);
+    else if (s.wtype == 23) project<ink_quant::block_iq4_xs>(s, args.tstride, block_row, token, lane, batch.tokens, base, A, stage);
+    else project<ink_quant::block_q6_K>(s, args.tstride, block_row, token, lane, batch.tokens, base, A, stage);
 #else
     __shared__ uint4 x_lds[4][4][2][16];
     const uint token = blockIdx.y * 64u;
