@@ -4,6 +4,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #define INK_GPU_CC 1
+// The RDNA paths' scheduling hint has no CUDA equivalent and no effect on results; this lets the
+// gfx12-layout reference kernels compile under nvcc (tests/gpu-kernels/cuda_dense_fp16.cu).
+#ifndef __builtin_amdgcn_sched_barrier
+#define __builtin_amdgcn_sched_barrier(mask) ((void)(mask))
+#endif
 #elif defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

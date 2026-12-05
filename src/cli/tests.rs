@@ -140,8 +140,12 @@ fn serve_settings_and_their_command_scope() {
     assert_eq!(usage_error(&["serve", "--active-requests", "9"]), UsageError::ActiveExceedsAdmitted);
     assert_eq!(usage_error(&["serve", "--output-buffer-kib", "0"]), UsageError::Range { flag: "--output-buffer-kib", maximum: 1024 });
     assert_eq!(usage_error(&["serve", "--active-device-kv-mib", "0"]), UsageError::DeviceKvCapacity);
-    assert_eq!(usage_error(&["serve", "--system", "x"]), UsageError::ServeGenerationFlag { flag: "system" });
-    assert_eq!(usage_error(&["serve", "--raw"]), UsageError::ServeGenerationFlag { flag: "raw" });
+    // serve rejects per-request generation flags only where `validate` compiles that rule (ROCm)
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
+    {
+        assert_eq!(usage_error(&["serve", "--system", "x"]), UsageError::ServeGenerationFlag { flag: "system" });
+        assert_eq!(usage_error(&["serve", "--raw"]), UsageError::ServeGenerationFlag { flag: "raw" });
+    }
     // the same keys from the file are merely unused by the other commands
     let parsed = layers(&["run"], &[], Some(r#"{"port": 9, "system": "from the file"}"#));
     assert_eq!(validate("run", &parsed), Ok(()));
@@ -215,7 +219,13 @@ fn warnings_are_typed_records_by_origin_backend_and_fallback() {
     assert_eq!(one(&ignored_warnings_on(Backend::Rocm, "run", &parsed), "kv_disk").map(|w| w.origin), Some(Origin::File));
     // defaults never warn, on any backend, for any command
     for backend in [Backend::Metal, Backend::Rocm, Backend::Cuda] {
-        for command in ["run", "chat", "serve", "bench", "check", "multistream"] {
+        let commands: &[&str] = if cfg!(any(all(target_os = "linux", feature = "rocm"), all(target_os = "macos", feature = "metal"))) {
+            &["run", "chat", "serve", "bench", "check", "multistream"]
+        } else {
+            // `multistream` only exists on ROCm and Metal builds
+            &["run", "chat", "serve", "bench", "check"]
+        };
+        for &command in commands {
             let parsed = layers(&[command], &[], None);
             assert!(ignored_warnings_on(backend, command, &parsed).is_empty(), "{backend:?} {command}");
         }

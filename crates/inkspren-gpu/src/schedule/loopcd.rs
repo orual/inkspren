@@ -46,7 +46,11 @@ impl Step<'_> {
             self.loopcd_apply(KernelId::LoopcdHidden, rows, blocks, cur)?;
             if self.is_decode_or_verify() {
                 if let Some((dir_ptr, end_msg_id, text_id)) = self.device.l17_coda_dispatch_info() {
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
                     let [meta_lo, meta_hi] = self.whole_meta.unwrap_or([0, 0]);
+                    // Only ROCm IQ3 records whole-decode graphs; elsewhere there is no graph metadata.
+                    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+                    let [meta_lo, meta_hi] = [0u32, 0];
                     let [prop_lo, prop_hi] = self.verify_proposals_words();
                     let args = SteerL17Args {
                         cur_off: Arena::vec(cur),
