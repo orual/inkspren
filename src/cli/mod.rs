@@ -106,8 +106,8 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         }
     }
     for setting in startup::setting_fields() {
-        if let Some(value) = explicit_value(parsed, setting) {
-            if let Some(error) = startup::unsupported(setting, backend, &value) {
+        if parsed.origin(setting).is_some() {
+            if let Some(error) = startup::unsupported(setting, backend, c.drafter) {
                 return Err(error);
             }
         }
@@ -200,11 +200,6 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         }
     }
     Ok(())
-}
-
-/// The text of an explicitly set setting, for the few rules that depend on the value.
-fn explicit_value(parsed: &startup::Parsed, setting: &str) -> Option<String> {
-    parsed.startup_field_value(setting)
 }
 
 /// The settings this backend has no use for, as typed values; the caller prints them.
@@ -405,7 +400,7 @@ pub(crate) fn usage<E: Into<startup::UsageError>>(result: std::result::Result<()
 }
 
 /// The layers and their validation, with the executable's exit codes. `help` prints and exits.
-fn parse_layers(argv: impl IntoIterator<Item = String>) -> Result<startup::Parsed> {
+fn parse_layers<S: Into<String>>(argv: impl IntoIterator<Item = S>) -> Result<startup::Parsed> {
     let parsed = startup::parse(argv, None, startup::xdg_config_home()).and_then(|parsed| match parsed.command {
         startup::Command::Help => Err(startup::ParseError::Help(startup::help_text())),
         _ => Ok(parsed),
@@ -416,15 +411,19 @@ fn parse_layers(argv: impl IntoIterator<Item = String>) -> Result<startup::Parse
             println!("{text}");
             std::process::exit(0);
         }
-        Err(startup::ParseError::Missing(report)) => {
-            eprintln!("{report}");
+        Err(startup::ParseError::Missing { text, suggestion }) => {
+            eprintln!("{text}\n{}", suggestion.render_pretty());
             std::process::exit(2);
         }
         Err(startup::ParseError::Usage(report)) => {
-            eprintln!("{report}");
+            eprintln!("{}", report.render_pretty());
             std::process::exit(2);
         }
-        Err(startup::ParseError::Other(error)) => return Err(eyre::eyre!("{error}")),
+        Err(startup::ParseError::NonUtf8ConfigPath(path)) => {
+            return Err(eyre::eyre!("config path is not valid UTF-8: {}", path.display()));
+        }
+        Err(startup::ParseError::Schema(error)) => return Err(eyre::eyre!("{error}")),
+        Err(startup::ParseError::Driver(error)) => return Err(eyre::eyre!("{error}")),
     };
     let command = parsed.command.as_str();
     if let Err(error) = validate(command, &parsed) {
@@ -637,12 +636,12 @@ pub(crate) fn main() -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| startup::StartupError::NonUtf8Args)?;
     let parsed = parse_layers(argv)?;
-    let command = parsed.command.as_str().to_string();
+    let command = parsed.command.as_str();
     let backend = startup::Backend::current();
     let set_in = |origin| startup::setting_fields().filter(|s| parsed.origin(s) == Some(origin)).count();
     tracing::info!(command, backend = %backend, cli = set_in(startup::Origin::Cli), env = set_in(startup::Origin::Env), file = set_in(startup::Origin::File), "layers resolved");
-    let mut options = startup_options(&command, &parsed)?;
-    for warning in ignored_warnings(&command, &parsed) {
+    let mut options = startup_options(command, &parsed)?;
+    for warning in ignored_warnings(command, &parsed) {
         tracing::warn!(setting = warning.setting, origin = ?warning.origin, backend = %warning.backend, fallback = %warning.fallback, "setting ignored");
         eprintln!("{warning}");
     }

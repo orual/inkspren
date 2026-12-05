@@ -16,18 +16,18 @@ fn layers(args: &[&str], env: &[(&str, &str)], config: Option<&str>) -> startup:
         std::fs::write(dir.path().join(startup::CONFIG_FILE), body).unwrap();
     }
     startup::parse(
-        args.iter().map(|s| s.to_string()),
-        Some(MockEnv::from_pairs(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))),
+        args.iter().copied(),
+        Some(MockEnv::from_pairs(env.iter().copied())),
         Some(dir.path().to_path_buf()),
     )
     .unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")))
 }
 
-fn options(args: &[&str]) -> (String, Opts) {
+fn options(args: &[&str]) -> (&'static str, Opts) {
     let parsed = layers(args, &[], None);
-    let command = parsed.command.as_str().to_string();
-    validate(&command, &parsed).unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")));
-    let options = startup_options(&command, &parsed).unwrap();
+    let command = parsed.command.as_str();
+    validate(command, &parsed).unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")));
+    let options = startup_options(command, &parsed).unwrap();
     (command, options)
 }
 
@@ -37,7 +37,7 @@ fn usage_error(args: &[&str]) -> UsageError {
 }
 
 fn parse_failure(args: &[&str]) -> ParseError {
-    startup::parse(args.iter().map(|s| s.to_string()), Some(MockEnv::default()), None).unwrap_err()
+    startup::parse(args.iter().copied(), Some(MockEnv::default()), None).unwrap_err()
 }
 
 #[test]
@@ -229,9 +229,9 @@ fn warnings_are_typed_records_by_origin_backend_and_fallback() {
 
 #[test]
 fn exactness_requests_fail_before_anything_runs() {
-    assert_eq!(startup::unsupported("kv_exact", Backend::Metal, "true"), Some(UsageError::PagerOptionOnMetal { flag: "kv-exact".into() }));
-    assert_eq!(startup::unsupported("kv4", Backend::Cuda, "full"), Some(UsageError::Kv4Backend));
-    assert_eq!(startup::unsupported("local_slots", Backend::Metal, "true"), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
+    assert_eq!(startup::unsupported("kv_exact", Backend::Metal, startup::DrafterChoice::Auto), Some(UsageError::PagerOptionOnMetal { flag: "kv-exact".into() }));
+    assert_eq!(startup::unsupported("kv4", Backend::Cuda, startup::DrafterChoice::Auto), Some(UsageError::Kv4Backend));
+    assert_eq!(startup::unsupported("local_slots", Backend::Metal, startup::DrafterChoice::Auto), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
 }
 
 #[cfg(all(target_os = "linux", feature = "rocm"))]

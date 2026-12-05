@@ -609,13 +609,18 @@ pub(crate) struct Parsed {
     layers: [Option<figue::ConfigValue>; 3],
 }
 
+fn object_get<'a>(value: &'a figue::ConfigValue, key: &str) -> Option<&'a figue::ConfigValue> {
+    match value {
+        figue::ConfigValue::Object(obj) => obj.value.get(key),
+        _ => None,
+    }
+}
+
 impl Parsed {
     fn layer<'a>(&'a self, field: &'a str) -> impl Iterator<Item = (usize, &'a figue::ConfigValue)> + 'a {
         self.layers.iter().enumerate().filter_map(move |(index, layer)| {
-            layer
-                .as_ref()
-                .and_then(|layer| layer.get_by_path(&vec!["cfg".to_string(), field.to_string()]))
-                .map(|value| (index, value))
+            let cfg = object_get(layer.as_ref()?, "cfg")?;
+            object_get(cfg, field).map(|value| (index, value))
         })
     }
 
@@ -627,28 +632,17 @@ impl Parsed {
         }
         self.layers[2]
             .as_ref()
-            .filter(|cli| cli.get_by_path(&vec![field.to_string()]).is_some())
+            .filter(|cli| object_get(cli, field).is_some())
             .map(|_| Origin::Cli)
-    }
-
-    /// The text of an explicitly set setting as its highest layer wrote it.
-    pub(crate) fn startup_field_value(&self, field: &str) -> Option<String> {
-        self.layer(field)
-            .max_by_key(|(index, _)| *index)
-            .map(|(_, value)| match value {
-                figue::ConfigValue::String(text) => text.value.clone(),
-                figue::ConfigValue::Bool(flag) => flag.value.to_string(),
-                figue::ConfigValue::Integer(number) => number.value.to_string(),
-                _ => String::new(),
-            })
     }
 
     /// Where in its layer `field` was written, in the order the layer was read; ties are impossible.
     fn position(&self, field: &str) -> usize {
         self.layer(field)
             .find_map(|(index, _)| {
-                let object = self.layers[index].as_ref()?.get_by_path(&vec!["cfg".to_string()])?;
-                let figue::ConfigValue::Object(object) = object else { return None };
+                let figue::ConfigValue::Object(object) = object_get(self.layers[index].as_ref()?, "cfg")? else {
+                    return None;
+                };
                 object.value.keys().position(|key| key == field)
             })
             .unwrap_or(usize::MAX)
@@ -942,7 +936,7 @@ impl From<&'static str> for UsageError {
 }
 
 /// Requests a backend must refuse rather than quietly not honour.
-pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Option<UsageError> {
+pub(crate) fn unsupported(setting: &str, backend: Backend, drafter: DrafterChoice) -> Option<UsageError> {
     match (backend, setting) {
         (Backend::Metal, "kv_v8_on_spill" | "kv_exact") => Some(UsageError::PagerOptionOnMetal { flag: UsageError::flag(setting) }),
         (Backend::Metal | Backend::Cuda, "kv4") => Some(UsageError::Kv4Backend),
@@ -954,18 +948,18 @@ pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Optio
             feature: format!("--{}", UsageError::flag(setting)).into(),
             backend: backend.name(),
         }),
-        (_, "drafter") if value == "dspark" => {
+        (_, "drafter") if drafter == DrafterChoice::DSpark => {
             if backend == Backend::Metal || (backend == Backend::Rocm && cfg!(all(feature = "rocm", feature = "iq3"))) {
                 None
             } else {
-                Some(UsageError::DrafterBackend { value: value.into() })
+                Some(UsageError::DrafterBackend { value: "dspark".into() })
             }
         }
-        (_, "drafter") if value == "dflash2" => {
+        (_, "drafter") if drafter == DrafterChoice::DFlash2 => {
             if backend == Backend::Rocm && cfg!(all(feature = "rocm", feature = "iq3")) {
                 None
             } else {
-                Some(UsageError::DrafterBackend { value: value.into() })
+                Some(UsageError::DrafterBackend { value: "dflash2".into() })
             }
         }
         _ => None,
@@ -1009,12 +1003,16 @@ pub(crate) enum StartupError {
 pub(crate) enum ParseError {
     /// `--help` or no command at all: figue's help for the requested scope, printed, exit 0.
     Help(String),
-    /// A required argument is missing; the rendered diagnostics go to stderr, exit code 2.
-    Missing(String),
-    /// An invalid invocation; the rendered diagnostics are meant for stderr, exit code 2.
-    Usage(String),
-    /// Anything else that stopped the configured layers from being read.
-    Other(String),
+    /// A required argument is missing; rendered on stderr, exit code 2.
+    Missing { text: String, suggestion: Box<figue::DriverReport> },
+    /// An invalid invocation; rendered on stderr, exit code 2.
+    Usage(Box<figue::DriverReport>),
+    /// Config directory path is not valid UTF-8.
+    NonUtf8ConfigPath(PathBuf),
+    /// Schema construction failed.
+    Schema(Box<dyn std::error::Error + Send + Sync>),
+    /// Any other driver failure.
+    Driver(Box<DriverError>),
 }
 
 /// The directory holding [`CONFIG_FILE`] when the XDG convention applies.
@@ -1048,13 +1046,24 @@ pub(crate) fn help_text() -> String {
 ///
 /// `None` reads the process environment and looks for no default file; tests pass a [`MockEnv`]
 /// and a temporary directory so nothing leaks in from the machine running them.
-pub(crate) fn parse(
-    argv: impl IntoIterator<Item = String>,
+pub(crate) fn parse<S: Into<String>>(
+    argv: impl IntoIterator<Item = S>,
     env: Option<MockEnv>,
     config_home: Option<PathBuf>,
 ) -> Result<Parsed, ParseError> {
+    let default_config = match config_home {
+        Some(dir) => {
+            let full = dir.join(CONFIG_FILE);
+            let utf8 = full
+                .into_os_string()
+                .into_string()
+                .map_err(|os| ParseError::NonUtf8ConfigPath(PathBuf::from(os)))?;
+            Some(utf8)
+        }
+        None => None,
+    };
     let builder = args::builder::<Cli>()
-        .map_err(|error| ParseError::Other(error.to_string()))?
+        .map_err(|error| ParseError::Schema(Box::new(error)))?
         .cli(|cli| cli.args(argv))
         .env(|env_layer| {
             let env_layer = env_layer.strict();
@@ -1066,7 +1075,7 @@ pub(crate) fn parse(
         .help(|help| help.program_name("inkspren").description(DESCRIPTION))
         .file(|file| {
             let file = file.format(args::JsoncFormat).strict();
-            match config_home.and_then(|dir| dir.join(CONFIG_FILE).into_os_string().into_string().ok()) {
+            match default_config {
                 Some(path) => file.default_paths([path]),
                 None => file,
             }
@@ -1088,12 +1097,11 @@ pub(crate) fn parse(
             })
         }
         Err(DriverError::Help { text, suggestion: Some(suggestion), .. }) => {
-            Err(ParseError::Missing(format!("{text}
-{}", suggestion.render_pretty())))
+            Err(ParseError::Missing { text, suggestion })
         }
         Err(DriverError::Help { text, .. }) => Err(ParseError::Help(text)),
-        Err(DriverError::Failed { report }) => Err(ParseError::Usage(report.render_pretty())),
-        Err(error) => Err(ParseError::Other(error.to_string())),
+        Err(DriverError::Failed { report }) => Err(ParseError::Usage(report)),
+        Err(error) => Err(ParseError::Driver(Box::new(error))),
     }
 }
 
@@ -1103,8 +1111,8 @@ mod tests {
 
     fn parse_with(args: &[&str], env: &[(&str, &str)], config_home: Option<PathBuf>) -> Result<Parsed, ParseError> {
         parse(
-            args.iter().map(|s| s.to_string()),
-            Some(MockEnv::from_pairs(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))),
+            args.iter().copied(),
+            Some(MockEnv::from_pairs(env.iter().copied())),
             config_home,
         )
     }
@@ -1141,7 +1149,6 @@ mod tests {
         assert_eq!(parsed.origin("max_tokens"), Some(Origin::Env));
         assert_eq!(parsed.origin("top_p"), Some(Origin::File));
         assert_eq!(parsed.origin("seed"), None, "a default has no origin");
-        assert_eq!(parsed.startup_field_value("max_tokens").as_deref(), Some("9"));
     }
 
     #[test]
@@ -1214,14 +1221,14 @@ mod tests {
     #[test]
     fn usage_errors_are_typed_with_their_structured_fields() {
         assert_eq!(
-            unsupported("kv_exact", Backend::Metal, "true"),
+            unsupported("kv_exact", Backend::Metal, DrafterChoice::Auto),
             Some(UsageError::PagerOptionOnMetal { flag: "kv-exact".into() })
         );
-        assert_eq!(unsupported("kv4", Backend::Cuda, "full"), Some(UsageError::Kv4Backend));
-        assert_eq!(unsupported("local_slots", Backend::Metal, "true"), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
-        assert_eq!(unsupported("drafter", Backend::Metal, "dspark"), None);
-        assert_eq!(unsupported("drafter", Backend::Metal, "dflash2"), Some(UsageError::DrafterBackend { value: "dflash2".into() }));
-        assert_eq!(unsupported("drafter", Backend::Rocm, "auto"), None);
+        assert_eq!(unsupported("kv4", Backend::Cuda, DrafterChoice::Auto), Some(UsageError::Kv4Backend));
+        assert_eq!(unsupported("local_slots", Backend::Metal, DrafterChoice::Auto), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
+        assert_eq!(unsupported("drafter", Backend::Metal, DrafterChoice::DSpark), None);
+        assert_eq!(unsupported("drafter", Backend::Metal, DrafterChoice::DFlash2), Some(UsageError::DrafterBackend { value: "dflash2".into() }));
+        assert_eq!(unsupported("drafter", Backend::Rocm, DrafterChoice::Auto), None);
         assert_eq!(UsageError::from("owned elsewhere"), UsageError::Message { message: "owned elsewhere".into() });
         assert_eq!(UsageError::from(String::from("owned elsewhere")), UsageError::Message { message: "owned elsewhere".into() });
         // a typed runtime error keeps its cause as a source
