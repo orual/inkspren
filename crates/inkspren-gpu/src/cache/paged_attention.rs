@@ -92,6 +92,31 @@ impl PagedArgs {
         }
     }
 
+    #[cfg(feature = "rocm")]
+    pub(crate) fn new_wide(
+        attn: AttnArgs,
+        arena_base: u32,
+        arena_stride: u32,
+        tokens: usize,
+        log_alpha: f32,
+        log_floor: f32,
+    ) -> Self {
+        assert!(tokens > MAX_QUERIES);
+        debug_assert!(attn.pos.checked_add(tokens as u32).is_some());
+        let mut per_query = [0.; MAX_QUERIES];
+        per_query[0] = log_alpha;
+        per_query[1] = log_floor;
+        Self {
+            attn,
+            arena_base,
+            arena_stride,
+            tokens: tokens as u32,
+            tile: HistoryTile::default(),
+            initialize: 0,
+            tau: per_query,
+        }
+    }
+
     pub(crate) fn history(self, tile: HistoryTile, initialize: bool) -> Self {
         debug_assert!((1..=PAGE_ROWS as u32).contains(&tile.rows));
         debug_assert!(tile

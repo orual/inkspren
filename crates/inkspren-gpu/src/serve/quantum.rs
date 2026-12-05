@@ -37,7 +37,15 @@ pub(super) fn prefill(
     } else {
         boundary
     };
-    if plan_wide && !engine.device.has_wide_prefill() {
+    if engine.wht_wide_under_pressure(session.pos).map_err(internal)? {
+        engine
+            .device
+            .finish_wide_prefill(engine.arena, false)
+            .map_err(internal)?;
+        engine
+            .try_wide_prefill(wide_end, wide_end - session.pos, images.is_empty())
+            .map_err(internal)?;
+    } else if plan_wide && !engine.device.has_wide_prefill() {
         engine
             .try_wide_prefill(wide_end, wide_end - session.pos, images.is_empty())
             .map_err(internal)?;
@@ -61,7 +69,7 @@ pub(super) fn prefill(
         fail_if_context_lost(&error);
     }
     if width > engine.prefill_width
-        && (end == wide_end || !matches!(result, Ok(true)) || cancelled())
+        && (end >= wide_end || !matches!(result, Ok(true)) || cancelled())
     {
         engine
             .device

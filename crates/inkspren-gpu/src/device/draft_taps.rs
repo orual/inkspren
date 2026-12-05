@@ -26,6 +26,10 @@ impl DraftTaps {
         let rows = stream.alloc_zeros(words)?;
         Ok(Self { rows, next: start, consume })
     }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.rows.len() / TAP_ROW_WORDS
+    }
 }
 
 impl Device {
@@ -76,9 +80,13 @@ impl Device {
     }
 
     pub(crate) fn draft_capacity(&self) -> Option<usize> {
-        self.draft_taps
-            .as_ref()
-            .map(|t| t.rows.len() / TAP_ROW_WORDS)
+        let base = self.draft_taps.as_ref()?.capacity();
+        Some(
+            self.wide
+                .as_ref()
+                .and_then(|w| w.draft_taps.as_ref())
+                .map_or(base, |b| b.buffer().len() / TAP_ROW_WORDS),
+        )
     }
 
     pub(crate) fn check_draft_frontier(&self, start: usize) -> Result<()> {
@@ -90,8 +98,13 @@ impl Device {
 
     pub(crate) fn draft_taps_address_at(&self, row_offset: usize, rows: usize) -> [u32; 2] {
         let tap = self.draft_taps.as_ref().unwrap();
-        assert!(rows > 0 && row_offset + rows <= tap.rows.len() / TAP_ROW_WORDS);
-        let base = crate::driver::address(tap.rows.device_ptr(&self.stream).0);
+        let buf = self
+            .wide
+            .as_ref()
+            .and_then(|w| w.draft_taps.as_ref())
+            .map_or(&tap.rows, |b| b.buffer());
+        assert!(rows > 0 && row_offset + rows <= buf.len() / TAP_ROW_WORDS);
+        let base = crate::driver::address(buf.device_ptr(&self.stream).0);
         let address = base + (row_offset * TAP_ROW_WORDS * size_of::<u16>()) as u64;
         [address as u32, (address >> 32) as u32]
     }
@@ -108,12 +121,17 @@ impl Device {
     ) -> Result<()> {
         self.check_draft_frontier(start)?;
         if let Some(tap) = &mut self.draft_taps {
+            let buf = self
+                .wide
+                .as_mut()
+                .and_then(|w| w.draft_taps.as_mut())
+                .map_or(&mut tap.rows, |b| b.buffer_mut());
             if row_offset != 0 {
                 let words = ids.len() * TAP_ROW_WORDS;
                 let src_start = row_offset * TAP_ROW_WORDS;
-                assert!(src_start >= words && src_start + words <= tap.rows.len());
+                assert!(src_start >= words && src_start + words <= buf.len());
                 // Disjoint device-to-device copy via raw pointers on the same stream.
-                let (ptr, _guard) = tap.rows.device_ptr_mut(&self.stream);
+                let (ptr, _guard) = buf.device_ptr_mut(&self.stream);
                 let dst = crate::driver::address(ptr) as *mut std::ffi::c_void;
                 let src = (crate::driver::address(ptr) + (src_start * size_of::<u16>()) as u64)
                     as *const std::ffi::c_void;
@@ -130,7 +148,7 @@ impl Device {
                     return Err(crate::driver::Error(status).into());
                 }
             }
-            (tap.consume)(&self.stream, start, ids, &tap.rows)?;
+            (tap.consume)(&self.stream, start, ids, buf)?;
             tap.next += ids.len();
         }
         Ok(())

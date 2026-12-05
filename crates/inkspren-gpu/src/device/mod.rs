@@ -568,6 +568,8 @@ pub(super) struct DecodeBindings {
 struct WideScratch {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     graph: Option<super::prefill_graph::Cache>,
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    draft_taps: Option<DedicatedBuffer<u16>>,
     arena: Arena,
     width: usize,
     act: DedicatedBuffer<f32>,
@@ -1150,8 +1152,13 @@ impl Device {
         row_bytes: usize,
         _iq3: bool,
         _q4_integer: bool,
+        _draft_taps: bool,
     ) -> usize {
-        let bytes = arena.allocation_words() * size_of::<f32>() + width * row_bytes;
+        let mut bytes = arena.allocation_words() * size_of::<f32>() + width * row_bytes;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if _draft_taps {
+            bytes += width * draft_taps::TAP_ROW_WORDS * size_of::<u16>();
+        }
         #[cfg(feature = "iq3")]
         if _iq3 {
             return bytes + super::native_experts::WideExpertScratch::bytes(width);
@@ -1209,6 +1216,19 @@ impl Device {
         } else {
             None
         };
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let draft_taps = if self.draft_taps.as_ref().is_some_and(|t| width > t.capacity()) {
+            let Some(buf) = DedicatedBuffer::allocate_words(
+                &self.stream,
+                width * draft_taps::TAP_ROW_WORDS,
+            )?
+            else {
+                return Ok(false);
+            };
+            Some(buf)
+        } else {
+            None
+        };
         let init = self
             .stream
             .memset_zeros(tile.buffer_mut())
@@ -1222,6 +1242,8 @@ impl Device {
         self.wide = Some(WideScratch {
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             graph: None,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            draft_taps,
             arena,
             width,
             act,
@@ -2503,8 +2525,14 @@ impl Device {
                 KernelId::WhtRecentSave,
                 KernelId::WhtRecentFinish,
                 KernelId::WhtAppendChunk,
+                KernelId::WhtPrepareAppendChunk,
+                KernelId::PagedKvCsUpdate,
                 KernelId::WhtFoldPages,
                 KernelId::WhtFoldPagesKv4,
+                KernelId::WhtFoldPagesKv4Wmma,
+                KernelId::WhtFoldPagesKv4DecodeWmma,
+                KernelId::WhtFoldPagesKv4IndependentWmma,
+                KernelId::WhtMergeDecode,
                 KernelId::WhtFoldPagesKv4Independent,
                 KernelId::WhtFetchUnion,
                 KernelId::WhtFetchUnionIndependent,

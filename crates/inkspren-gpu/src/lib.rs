@@ -212,6 +212,8 @@ impl SessionKind {
 struct Engine {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft: Option<draft_runtime::DraftRuntime>,
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    deferred_draft: Option<draft_runtime::DeferredDraft>,
     #[cfg(all(all(feature = "rocm", feature = "iq3"), feature = "serve"))]
     draft_source: Option<draft_runtime::DraftSource>,
     model: RuntimeModel,
@@ -427,6 +429,8 @@ impl Engine {
             model,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             draft: None,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            deferred_draft: None,
             #[cfg(all(all(feature = "rocm", feature = "iq3"), feature = "serve"))]
             draft_source: None,
             device,
@@ -973,7 +977,9 @@ impl Engine {
         let wht_active =
             self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some());
         let (pager_bytes, wht_plan) = if wht_active {
-            let Some((bytes, reserve, half_cap)) = self.prepare_wht_prefill(end - new_ids, end)?
+            let start = end - new_ids;
+            let plan_end = (start + 32_768).min(end);
+            let Some((bytes, reserve, half_cap)) = self.prepare_wht_prefill(start, plan_end)?
             else {
                 return Ok(false);
             };
@@ -998,9 +1004,10 @@ impl Engine {
             8
         };
         let arena = |width| Arena::new(wide_splits, vocab_pad, width, guidance);
+        const COMPOSITOR_MARGIN: usize = 256 * 1024 * 1024;
         let headroom = |device: &Device| -> Result<cache::Headroom> {
             match wht_plan {
-                Some((reserve, _)) => device.physical_headroom(reserve),
+                Some((reserve, _)) => device.physical_headroom(reserve + COMPOSITOR_MARGIN),
                 None => device.pager_headroom(pager_bytes, 0),
             }
         };
@@ -1016,22 +1023,23 @@ impl Engine {
             .sparse
             .max_wide_width
             .filter(|&w| w >= 256)
-            .unwrap_or_else(|| {
-                if self.pager.as_ref().and_then(|p| p.wht.as_ref()).and_then(|w| w.selection.as_ref()).is_some_and(|s| s.style_id() == 6) {
-                    1536
-                } else {
-                    prefill::MAX_IQ3_WIDE
-                }
-            });
-        let new_ids = if iq3 {
-            new_ids.min(wide_cap.min(prefill::MAX_IQ3_WIDE))
-        } else {
-            new_ids
-        };
+            .unwrap_or(prefill::MAX_WIDE);
+        let new_ids = new_ids.min(wide_cap.min(prefill::MAX_WIDE));
         let q4_integer = self.device.q4_integer_prefill();
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let has_draft_taps = self.device.draft_capacity().is_some();
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let has_draft_taps = false;
         let widths = |spare| {
             prefill::transient_widths(new_ids, cap_spare(spare), |width| {
-                Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer)
+                Device::wide_prefill_bytes(
+                    arena(width),
+                    width,
+                    row_bytes,
+                    iq3,
+                    q4_integer,
+                    has_draft_taps,
+                )
             })
         };
         let reclaim = self.device.hot_pair_bytes();
@@ -1103,12 +1111,92 @@ impl Engine {
         let pager_bytes = pager.allocated_device_bytes();
         let (extra_reserve, cap_half) = match self.device.remaining_device_budget(pager_bytes) {
             Some(rem) => (rem.max(kv_reserve), false),
-            None => (kv_reserve, true),
+            None => (kv_reserve, false),
         };
         Ok(Some((pager_bytes, extra_reserve, cap_half)))
     }
 
+    #[cfg(feature = "serve")]
+    pub(crate) fn wht_wide_under_pressure(&self, pos: usize) -> Result<bool> {
+        if !self.device.has_wide_prefill() || !self.uses_wht_pager() {
+            return Ok(false);
+        }
+        let Some(pool) = self.pager.as_ref().and_then(|p| p.wht.as_ref()) else {
+            return Ok(false);
+        };
+        let next_end = (pos + 32_768).min(self.position_limit());
+        let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
+        let Some(reserve) = pool.spilling_prefill_reserve_bytes(slots, next_end, next_end + 1)?
+        else {
+            return Ok(false);
+        };
+        const COMPOSITOR_MARGIN: usize = 256 * 1024 * 1024;
+        let live = self.device.physical_headroom(reserve + COMPOSITOR_MARGIN)?;
+        Ok(live.available() == 0)
+    }
+
     fn prefill_with_lease(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        emit_last: bool,
+        cancelled: Option<&impl Fn() -> bool>,
+    ) -> Result<bool> {
+        if cancelled.is_some_and(|check| check()) {
+            return Ok(false);
+        }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if self.deferred_draft.is_some() {
+            let tail = draft_runtime::DFLASH2_WINDOW;
+            if tokens.len() > tail {
+                let split = tokens.len() - tail;
+                if !self.prefill_with_lease_inner(pos, &tokens[..split], false, cancelled)? {
+                    return Ok(false);
+                }
+                self.activate_deferred_draft(pos + split)?;
+                return self.prefill_with_lease_inner(
+                    pos + split,
+                    &tokens[split..],
+                    emit_last,
+                    cancelled,
+                );
+            }
+            self.activate_deferred_draft(pos)?;
+        }
+        self.prefill_with_lease_inner(pos, tokens, emit_last, cancelled)
+    }
+
+    fn prefill_with_lease_inner(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        emit_last: bool,
+        cancelled: Option<&impl Fn() -> bool>,
+    ) -> Result<bool> {
+        const WHT_LEASE_SPAN: usize = 32_768;
+        let wht_active =
+            self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some());
+        if wht_active && tokens.len() > WHT_LEASE_SPAN {
+            let mut offset = 0;
+            while offset < tokens.len() {
+                let end = (offset + WHT_LEASE_SPAN).min(tokens.len());
+                let is_last = end == tokens.len();
+                if !self.prefill_single_lease(
+                    pos + offset,
+                    &tokens[offset..end],
+                    emit_last && is_last,
+                    cancelled,
+                )? {
+                    return Ok(false);
+                }
+                offset = end;
+            }
+            return Ok(true);
+        }
+        self.prefill_single_lease(pos, tokens, emit_last, cancelled)
+    }
+
+    fn prefill_single_lease(
         &mut self,
         pos: usize,
         tokens: &[u32],

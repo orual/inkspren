@@ -193,8 +193,10 @@ struct ColdCache {
     cap: usize,
     slots: Vec<Option<Location>>,
     used_at: Vec<u64>,
-    hits: Vec<u32>,
+    hits: Vec<u8>,
     index: HashMap<Location, usize>,
+    next_free: usize,
+    clock_hand: usize,
     tick: u64,
     table_host: [HostBuffer<u64>; 2],
     table_dev: [Buffer<u64>; 2],
@@ -218,6 +220,8 @@ impl ColdCache {
             used_at: vec![0; cap],
             hits: vec![0; cap],
             index: HashMap::with_capacity(cap),
+            next_free: 0,
+            clock_hand: 0,
             tick: 0,
             table_host: [pinned(stream, init_table)?, pinned(stream, init_table)?],
             table_dev: [
@@ -484,50 +488,52 @@ impl Cold {
         cache.ensure_table(stream, range_len)?;
         cache.tick = cache.tick.wrapping_add(1);
         let now = cache.tick;
-        // Periodically age hit counts so old working sets (e.g. prefill -> decode)
-        // decay quickly while active recurrent pages stay pinned.
-        if now.is_multiple_of(32) {
-            for h in &mut cache.hits {
-                *h >>= 1;
-            }
-        }
 
         // Pass 1: pin all currently cached entries used by this call so misses cannot evict them.
         for &(_, loc) in selected {
             if let Some(&slot) = cache.index.get(&loc) {
                 cache.used_at[slot] = now;
-                cache.hits[slot] = cache.hits[slot].saturating_add(1).min(4);
+                cache.hits[slot] = cache.hits[slot].saturating_add(1).min(3);
             }
         }
 
-        // Pass 2: assign scan-resistant victim slots for unique missed pages.
-        // Prefer empty slots first, then cold probation slots (hits == 0) in MRU order to
-        // prevent cyclic Belady thrashing across the 8 full-attention visits, and finally
-        // lowest-frequency / oldest hot slots.
+        // Pass 2: assign victim slots in O(1) amortized via second-chance CLOCK.
+        // Newly inserted pages start with hits=1 (surviving one sweep so the next decode step
+        // can hit them instead of thrashing across layers), while recurrent pages climb to 3.
         let mut misses: Vec<(Location, usize)> = Vec::new();
         for &(_, loc) in selected {
             if cache.index.contains_key(&loc) {
                 self.traffic.cache_hits += 1;
             } else {
-                let victim = (0..cache.cap)
-                    .filter(|&i| cache.used_at[i] != now)
-                    .min_by_key(|&i| {
-                        if cache.slots[i].is_none() {
-                            (0u8, 0u32, 0u64)
-                        } else if cache.hits[i] <= 1 {
-                            (1u8, cache.hits[i], u64::MAX - cache.used_at[i])
-                        } else {
-                            (2u8, cache.hits[i], cache.used_at[i])
+                let victim = if cache.next_free < cache.cap {
+                    let s = cache.next_free;
+                    cache.next_free += 1;
+                    s
+                } else {
+                    let cap = cache.cap;
+                    let mut hand = cache.clock_hand;
+                    let found = loop {
+                        if cache.used_at[hand] != now {
+                            if cache.hits[hand] == 0 {
+                                break hand;
+                            }
+                            cache.hits[hand] -= 1;
                         }
-                    })
-                    .unwrap();
+                        hand += 1;
+                        if hand == cap {
+                            hand = 0;
+                        }
+                    };
+                    cache.clock_hand = if found + 1 == cap { 0 } else { found + 1 };
+                    found
+                };
                 debug_assert!(cache.used_at[victim] != now);
                 if let Some(old) = cache.slots[victim] {
                     cache.index.remove(&old);
                 }
                 cache.slots[victim] = Some(loc);
                 cache.used_at[victim] = now;
-                cache.hits[victim] = 0;
+                cache.hits[victim] = 1;
                 cache.index.insert(loc, victim);
                 misses.push((loc, victim));
                 self.traffic.cache_misses += 1;

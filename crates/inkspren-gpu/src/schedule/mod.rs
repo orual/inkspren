@@ -297,11 +297,31 @@ impl<'a> Step<'a> {
         let pos = base.pos as usize;
         // Positions are unbounded (a session may run past the GGUF metadata), so the
         // scale is formed for the rows of this tile only.
-        let mut tau = [0.; super::paged_attention::MAX_QUERIES];
-        for (scale, at) in tau.iter_mut().zip(pos..pos + rows) {
-            *scale = full_tau(self.model, at);
-        }
-        let args = PagedArgs::new(base, arena_base, arena_stride, &tau[..rows]);
+        #[cfg(feature = "rocm")]
+        let args = if rows > super::paged_attention::MAX_QUERIES {
+            PagedArgs::new_wide(
+                base,
+                arena_base,
+                arena_stride,
+                rows,
+                self.model.log_alpha,
+                self.model.log_floor,
+            )
+        } else {
+            let mut tau = [0.; super::paged_attention::MAX_QUERIES];
+            for (scale, at) in tau.iter_mut().zip(pos..pos + rows) {
+                *scale = full_tau(self.model, at);
+            }
+            PagedArgs::new(base, arena_base, arena_stride, &tau[..rows])
+        };
+        #[cfg(not(feature = "rocm"))]
+        let args = {
+            let mut tau = [0.; super::paged_attention::MAX_QUERIES];
+            for (scale, at) in tau.iter_mut().zip(pos..pos + rows) {
+                *scale = full_tau(self.model, at);
+            }
+            PagedArgs::new(base, arena_base, arena_stride, &tau[..rows])
+        };
         if self.pager.as_ref().is_some_and(|p| p.wht.is_some()) {
             return self.wht_attention(slot, args, pos, rows, act);
         }
@@ -513,18 +533,25 @@ impl<'a> Step<'a> {
             dc_mean: pool.dc_mean_addr(self.device, slot),
         };
         let packed = |a| ArgPack::new(&[a]);
-        let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let prepare = if journal == [0; 3] { prepare } else {
-            (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(&base, journal))
-        };
-        issue(
-            self.device,
-            prepare.0,
-            &prepare.1,
-            (NKV as u32, 1, 1),
-            kv8.then_some(&mut pager.current),
-        )?;
+        let fused_prepare = cfg!(feature = "rocm")
+            && !hybrid
+            && journal == [0; 3]
+            && rows >= 16
+            && (pos > 0 || !self.device.sparse.wht_dc_mean);
+        if !fused_prepare {
+            let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            let prepare = if journal == [0; 3] { prepare } else {
+                (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(&base, journal))
+            };
+            issue(
+                self.device,
+                prepare.0,
+                &prepare.1,
+                (NKV as u32, 1, 1),
+                kv8.then_some(&mut pager.current),
+            )?;
+        }
         if pos == 0 {
             if let Some(addr) = pool.ensure_dc_mean_buf(self.device, slot)? {
                 prepared.dc_mean = addr;
@@ -696,9 +723,10 @@ impl<'a> Step<'a> {
                         )?;
                     }
                 } else if a.style == 6 {
-                    // GTile=4 shares each uint4 K-load & 4-bit unpack across 64 prefill queries (4x less DRAM!).
-                    // Split far pages across z_splits=8 on decode so all 64 CUs stay saturated.
-                    let x_blocks = if independent { groups } else { groups.div_ceil(4) };
+                    // ROCm uses GTile=8 Wave32 INT8 WMMA (128 rows / 384 queries per CTA); CUDA uses GTile=4.
+                    // Split far pages across z_splits=8 on decode/small chunks so all 64 CUs stay saturated.
+                    let gtile = if cfg!(feature = "rocm") { 8 } else { 4 };
+                    let x_blocks = if independent { groups } else { groups.div_ceil(gtile) };
                     let z_splits = if x_blocks <= 4 { 8u32 } else { 1u32 };
                     launch(
                         device,
@@ -797,7 +825,18 @@ impl<'a> Step<'a> {
                     rows,
                     true,
                 )]);
-                issue(device, KernelId::WhtAppendChunk, &append, head_grid, None)?;
+                if fused_prepare {
+                    issue(device, KernelId::WhtPrepareAppendChunk, &append, head_grid, None)?;
+                    issue(
+                        device,
+                        KernelId::PagedKvCsUpdate,
+                        &ArgPack::new(&[base]),
+                        (NKV as u32, 1, 1),
+                        None,
+                    )?;
+                } else {
+                    issue(device, KernelId::WhtAppendChunk, &append, head_grid, None)?;
+                }
                 let sealed = end / PAGE_ROWS - pos / PAGE_ROWS;
                 if sparse.is_some() && sealed != 0 {
                     issue(
@@ -809,6 +848,16 @@ impl<'a> Step<'a> {
                     )?;
                 }
             }
+            #[cfg(feature = "rocm")]
+            let use_wmma_fold = rows >= 16
+                && !independent
+                && pool.mode == super::cache::pager::wht::Mode::Kv4
+                && sparse.is_none_or(|a| (a.use_centroids & 1) == 0);
+            #[cfg(feature = "rocm")]
+            let use_decode_wmma_fold = (1..=5).contains(&rows)
+                && self.ar.max_split >= 8
+                && pool.mode == super::cache::pager::wht::Mode::Kv4
+                && sparse.is_none_or(|a| (a.use_centroids & 1) == 0);
             let fold = |device: &mut Device,
                         table: usize,
                         range: std::ops::Range<usize>,
@@ -818,6 +867,34 @@ impl<'a> Step<'a> {
                 let args = ArgPack::new(&[FoldArgs::new(
                     prepared, sparse, table, partial, range, rows, emit,
                 )]);
+                #[cfg(feature = "rocm")]
+                if use_wmma_fold && tiles == 1 {
+                    issue(
+                        device,
+                        KernelId::WhtFoldPagesKv4Wmma,
+                        &args,
+                        (groups as u32, NKV as u32, 1),
+                        None,
+                    )?;
+                    return Ok(());
+                }
+                #[cfg(feature = "rocm")]
+                if use_decode_wmma_fold {
+                    let k = if independent {
+                        KernelId::WhtFoldPagesKv4IndependentWmma
+                    } else {
+                        KernelId::WhtFoldPagesKv4DecodeWmma
+                    };
+                    issue(device, k, &args, (1, NKV as u32, 7), None)?;
+                    issue(
+                        device,
+                        KernelId::WhtMergeDecode,
+                        &args,
+                        (rows as u32, NH as u32, 1),
+                        None,
+                    )?;
+                    return Ok(());
+                }
                 issue(
                     device,
                     fold_kernel,
@@ -2628,7 +2705,17 @@ impl<'a> Step<'a> {
                 } else {
                     positions.end <= cap
                 };
-            if tensor_wide {
+            let wht_wide = !self.is_verify_live()
+                && !swa
+                && query_start == positions.start
+                && (positions.start > 0 || !self.device.sparse.wht_dc_mean)
+                && self.pager.as_ref().is_some_and(|p| {
+                    p.wht.as_ref().is_some_and(|w| {
+                        w.recent.is_none() && w.mode == super::cache::pager::wht::Mode::Kv4
+                    })
+                })
+                && positions.len() >= TENSOR_QUERY_TILE;
+            if tensor_wide || wht_wide {
                 EXT
             } else {
                 super::prefill::ATTENTION_PREFILL_WIDTH

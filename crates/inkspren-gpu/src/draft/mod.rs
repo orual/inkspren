@@ -45,7 +45,7 @@ impl DraftRuntime {
     }
 
     fn tap_rows(e: &Engine) -> usize {
-        e.position_limit().min(super::prefill::MAX_IQ3_WIDE).max(WIDTH)
+        e.position_limit().min(super::prefill::FAST_PREFILL_WIDTH).max(WIDTH)
     }
 
     fn consumer(&self) -> Box<super::device::draft_taps::Consume> {
@@ -59,7 +59,7 @@ impl DraftRuntime {
         e.device.attach_draft_taps(self.tap_rows, start, self.consumer())
     }
 
-    fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool) -> Result<Self> {
+    fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool, start: usize) -> Result<Self> {
         if !registered && !assets::is_draft_target(model)? {
             return Err(crate::DraftError::RequiresRegisteredIq3Target.into());
         }
@@ -68,6 +68,12 @@ impl DraftRuntime {
         // Engine owns the mapped GGUF and resident output head; the Runtime retires
         // its producer before those owners are released or rebound.
         let producer = Arc::new(Mutex::new(unsafe { Drafter::open(e, &paths)? }));
+        if start > 0 && !producer.lock().unwrap().seek_empty(start)? {
+            return Err(crate::DraftError::RequestedDrafterUnavailable {
+                reason: "drafter does not support deferred tail attach",
+            }
+            .into());
+        }
         let verify = Verify::new(e)?;
         let mode = match kind {
             DraftKind::DSpark => "dspark",
@@ -85,7 +91,7 @@ impl DraftRuntime {
             mode,
             spec_width,
         };
-        if let Err(error) = result.bind(e, 0) {
+        if let Err(error) = result.bind(e, start) {
             e.device.release_verify()?;
             return Err(error);
         }
@@ -95,6 +101,15 @@ impl DraftRuntime {
         );
         Ok(result)
     }
+}
+
+pub(super) const DFLASH2_WINDOW: usize = 2048;
+
+pub(super) struct DeferredDraft {
+    candidates: &'static [DraftKind],
+    model: std::path::PathBuf,
+    registered: bool,
+    explicit: bool,
 }
 
 #[cfg(feature = "serve")]
@@ -216,15 +231,62 @@ impl Engine {
         }
         #[cfg(not(feature = "serve"))]
         let _ = exclusive;
+        if candidates.first() == Some(&DraftKind::DFlash2) {
+            // Defer DFlash2 allocation until the final 2048-token sliding window of prefill
+            // so long prefills keep +549 MiB VRAM and skip redundant ring overwrites.
+            if opts.drafter.explicit() {
+                if !opts.registered_iq3 && !assets::is_draft_target(Path::new(&opts.model))? {
+                    return Err(crate::DraftError::RequiresRegisteredIq3Target.into());
+                }
+                assets::resolve_draft(DraftKind::DFlash2)?;
+            }
+            self.deferred_draft = Some(DeferredDraft {
+                candidates,
+                model: Path::new(&opts.model).to_path_buf(),
+                registered: opts.registered_iq3,
+                explicit: opts.drafter.explicit(),
+            });
+            return Ok(());
+        }
         let mut last_error = None;
         for &kind in candidates {
-            match DraftRuntime::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
+            match DraftRuntime::open(self, kind, Path::new(&opts.model), opts.registered_iq3, 0) {
                 Ok(runtime) => {
                     self.draft = Some(runtime);
                     return Ok(());
                 }
                 Err(error) if !opts.drafter.explicit() => {
                     // No target work was submitted. Only continue if the stream remains usable.
+                    super::reload::drain(&self.device.stream)?;
+                    self.device.release_verify()?;
+                    last_error = Some(error);
+                }
+                Err(error) => {
+                    return Err(crate::DraftError::OpenFailed { source: error }.into());
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            eprintln!("[inkspren] drafter auto: whole B1 ({error})");
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate_deferred_draft(&mut self, start: usize) -> Result<()> {
+        let Some(deferred) = self.deferred_draft.take() else {
+            return Ok(());
+        };
+        let mut last_error = None;
+        for &kind in deferred.candidates {
+            if start > 0 && kind != DraftKind::DFlash2 {
+                continue;
+            }
+            match DraftRuntime::open(self, kind, &deferred.model, deferred.registered, start) {
+                Ok(runtime) => {
+                    self.draft = Some(runtime);
+                    return Ok(());
+                }
+                Err(error) if !deferred.explicit => {
                     super::reload::drain(&self.device.stream)?;
                     self.device.release_verify()?;
                     last_error = Some(error);
@@ -282,7 +344,7 @@ impl Engine {
         };
         let mut last_error = None;
         for &kind in candidates {
-            match DraftRuntime::open(self, kind, model, registered_iq3) {
+            match DraftRuntime::open(self, kind, model, registered_iq3, 0) {
                 Ok(runtime) => {
                     self.draft = Some(runtime);
                     return Ok(());

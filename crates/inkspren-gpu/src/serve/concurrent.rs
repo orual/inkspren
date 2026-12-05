@@ -330,6 +330,8 @@ impl Active {
                 let plan_wide =
                     solo && !self.solo_prefill_planned && (!tool_request || self.used_tool_cut);
                 self.solo_prefill_planned = solo;
+                let had_wide = engine.device.has_wide_prefill();
+                let prev_pos = self.live.pos;
                 self.width = engine.with_live(&mut self.live, tk.eos, |session| {
                     quantum::prefill(
                         session,
@@ -341,6 +343,13 @@ impl Active {
                         cancel,
                     )
                 })?;
+                if engine.uses_wht_pager()
+                    && !engine.device.has_wide_prefill()
+                    && ((had_wide || self.width > engine.prefill_width)
+                        || (self.live.pos / 4_096 != prev_pos / 4_096))
+                {
+                    self.solo_prefill_planned = false;
+                }
                 if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
                     self.phase = Phase::Capture(plan);
                     self.solo_prefill_planned = false;

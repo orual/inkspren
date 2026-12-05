@@ -74,7 +74,7 @@ pub(crate) struct SparseArgs {
     pub far: u32,
     pub top: u32,
     words: u32,
-    use_centroids: u32,
+    pub use_centroids: u32,
 }
 const _: () = assert!(size_of::<SparseArgs>() == 784 && align_of::<SparseArgs>() == 4);
 // Pointers are serialized as two initialized words; owners live on the same stream.
@@ -197,8 +197,7 @@ fn address(p: usize) -> [u32; 2] {
 }
 
 const SUMMARY_WORDS: usize = SUMMARY_PAGE_BYTES / size_of::<u32>();
-const SELECT_GROUPS: usize =
-    super::super::super::paged_attention::MAX_QUERIES.div_ceil(QUERY_GROUP);
+const SELECT_GROUPS: usize = EXT.div_ceil(QUERY_GROUP);
 
 fn allocation_pages(need: usize, capacity: usize) -> usize {
     assert!(need <= capacity);
@@ -452,10 +451,6 @@ impl Selection {
             summaries: std::array::from_fn(|_| None),
             scratch: None,
         })
-    }
-
-    pub(crate) fn style_id(&self) -> u32 {
-        self.style
     }
 
     pub(crate) fn current_top(&self, is_decode: bool, far_pages: usize) -> usize {
@@ -1589,7 +1584,7 @@ impl Pool {
 #[test]
 fn trial_never_turns_rejected_suffix_into_an_eviction_source() {
     let pos = EXT + 3 * PAGE_ROWS - 2;
-    let mut pool = Pool::new(Mode::Kv4, 32 * PAGE_ROWS, 2, None).unwrap();
+    let mut pool = Pool::new(Mode::Kv4, 32 * PAGE_ROWS, 2, None, &inkspren_core::runtime::SparseOptions::default()).unwrap();
     let slot = 0;
     let visit = &mut pool.visits[slot];
     visit.rows = pos + 4;
@@ -1616,9 +1611,9 @@ fn selector_workspace_tracks_reserved_pages_across_old_cap() {
     let anchors = [0, 31, 2047, 2048, 8593, 16384];
     let mut previous = Vec::new();
     for (rows, logical, pages, work, pins) in [
-        (262_144usize, 2048, 2048, 135_168, 64),
-        (262_145, 2049, 4096, 270_336, 128),
-        (1_099_999, 8594, 16384, 1_081_344, 512),
+        (262_144usize, 2048, 2048, NKV * SELECT_GROUPS * (2048 + 64), 64),
+        (262_145, 2049, 4096, NKV * SELECT_GROUPS * (4096 + 128), 128),
+        (1_099_999, 8594, 16384, NKV * SELECT_GROUPS * (16384 + 512), 512),
     ] {
         assert_eq!(rows.div_ceil(PAGE_ROWS), logical);
         assert_eq!(allocation_pages(logical, limit), pages);
@@ -1656,7 +1651,7 @@ fn summary_growth_copies_only_initialized_complete_pages() {
 
 #[test]
 fn cold_recycling_protects_the_first_query_window_and_uncommitted_rows() -> Result<()> {
-    let mut pool = Pool::new(Mode::Kv4, 16_384, 2, None)?;
+    let mut pool = Pool::new(Mode::Kv4, 16_384, 2, None, &inkspren_core::runtime::SparseOptions::default())?;
     pool.visits[0].rows = EXT + PAGE_ROWS - 2;
     assert_eq!(pool.eviction_slot(), None);
     pool.visits[0].rows += 1;
@@ -1674,7 +1669,7 @@ fn cold_recycling_protects_the_first_query_window_and_uncommitted_rows() -> Resu
 
 #[test]
 fn snapshot_excludes_preallocated_unsealed_pages() -> Result<()> {
-    let mut pool = Pool::new(Mode::Kv4, 262_144, 2, None)?;
+    let mut pool = Pool::new(Mode::Kv4, 262_144, 2, None, &inkspren_core::runtime::SparseOptions::default())?;
     // Reproduces the exact NodeBB turn-163 state: 1,428 sealed pages (182,784 rows)
     // with 55 extra preallocated unsealed pages in `visit.pages`.
     pool.visits[0].rows = 1_428 * PAGE_ROWS;
