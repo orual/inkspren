@@ -38,6 +38,11 @@ def main() -> None:
         choices=("continuous", "per_turn", "bookend_silence"),
         default="continuous",
     )
+    ap.add_argument("--dual-silence", action="store_true", help="Emit <sh_sil> (200011) on initial gap ticks -> <l_sil> (200007)")
+    ap.add_argument("--short-silence-ticks", type=int, default=1, help="Number of leading gap ticks emitted as <sh_sil> when --dual-silence")
+    ap.add_argument("--enrich-system-prompts", action="store_true", help="Apply compositional system_context variation to promptless/boilerplate episodes")
+    ap.add_argument("--prompt-dropout", type=float, default=0.25, help="Fraction of promptless episodes left empty when --enrich-system-prompts")
+    ap.add_argument("--add-turn0-thinking", action="store_true", help="Inject strictly causal th0_spec at 35%% of long Turn-0 user prompts")
     ap.add_argument("--no-eom-overlap", action="store_true")
     ap.add_argument("--max-ticks", type=int, default=0, help="0 = no tick cap")
     ap.add_argument("--max-kv", type=int, default=0, help="0 = no non-silent KV cap")
@@ -104,6 +109,25 @@ def main() -> None:
         train_path.open("w", encoding="utf-8") as f_train,
         val_path.open("w", encoding="utf-8") as f_val,
     ):
+        if args.enrich_system_prompts:
+            from enrich_system_prompts import synthesize_system_context, synthesize_system_think
+            for ep in all_ir:
+                ep_dict = ep.to_dict()
+                ep.system_context = synthesize_system_context(
+                    ep_dict, seed=args.seed, dropout=args.prompt_dropout
+                )
+                if not str(ep.source_meta.get("system_think") or "").strip():
+                    sys_think = synthesize_system_think(
+                        ep_dict, ep.system_context, seed=args.seed
+                    )
+                    if sys_think:
+                        ep.source_meta["system_think"] = sys_think
+
+        if args.add_turn0_thinking:
+            from add_turn0_thinking import process_episodes
+            all_ir, t0_stats = process_episodes(all_ir, mode="fast", seed=args.seed)
+            print(f"[turn0] injected causal th0_spec: {t0_stats}", flush=True)
+
         for idx, ep in enumerate(all_ir):
             try:
                 rec = render_episode(
@@ -113,6 +137,8 @@ def main() -> None:
                     reschedule=True,
                     silence_keep_prob=args.silence_keep_prob,
                     delimiter_mode=args.delimiter_mode,
+                    dual_silence=args.dual_silence,
+                    short_silence_ticks=args.short_silence_ticks,
                     allow_eom_overlap=not args.no_eom_overlap,
                     seed=args.seed,
                 )
@@ -153,6 +179,9 @@ def main() -> None:
     manifest = {
         "profile": profile.name,
         "delimiter_mode": args.delimiter_mode,
+        "dual_silence": args.dual_silence,
+        "short_silence_ticks": args.short_silence_ticks if args.dual_silence else 0,
+        "enrich_system_prompts": args.enrich_system_prompts,
         "allow_eom_overlap": not args.no_eom_overlap,
         "total_rendered": train_count + val_count,
         "train_count": train_count,

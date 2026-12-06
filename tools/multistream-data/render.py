@@ -100,6 +100,7 @@ class ModelProfile:
     eom_id: int
     peer_id: int
     tool_id: int
+    short_silence_id: int = 200_011
     native_framing: bool = True
     # Framing strings (can be swapped for any other model's protocol tokens).
     system_prefix: str = "<|message_system|><|content_text|>"
@@ -178,6 +179,9 @@ def format_span_text(
 
     if ch == "system_input":
         body = c if isinstance(c, str) else str(c.get("text", c))
+        if delimiter_mode == "continuous":
+            prefix = profile.system_prefix if is_channel_first else "\n"
+            return f"{prefix}{body}", False
         open_hdr = is_channel_first or prev_ended_with_eom or delimiter_mode == "bookend_silence"
         prefix = profile.system_prefix if open_hdr else ""
         append_eom = True if delimiter_mode == "bookend_silence" else span.eom
@@ -185,6 +189,9 @@ def format_span_text(
 
     if ch == "user_input":
         body = c if isinstance(c, str) else str(c.get("text", c))
+        if delimiter_mode == "continuous":
+            prefix = profile.user_prefix if is_channel_first else ""
+            return f"{prefix}{body}", False
         open_hdr = is_channel_first or prev_ended_with_eom or delimiter_mode == "bookend_silence"
         prefix = profile.user_prefix if open_hdr else ""
         append_eom = True if delimiter_mode == "bookend_silence" else span.eom
@@ -288,6 +295,21 @@ def tokenize_episode_spans(
     return tokens_by_id
 
 
+def _has_pre_user_thinking(spans: list[Span]) -> bool:
+    """Return True if an existing thinking span already starts before all user_input spans."""
+    thinking_spans = [s for s in spans if s.channel == "thinking"]
+    if not thinking_spans:
+        return False
+    user_spans = [s for s in spans if s.channel == "user_input"]
+    if not user_spans:
+        return any(not s.depends_on for s in thinking_spans)
+    u_starts = [s.start_tick for s in user_spans if s.start_tick is not None]
+    t_starts = [s.start_tick for s in thinking_spans if s.start_tick is not None]
+    if u_starts and t_starts:
+        return min(t_starts) < min(u_starts)
+    return any(not s.depends_on for s in thinking_spans)
+
+
 def render_episode(
     episode: Episode,
     tokenizer: TokenizerBackend,
@@ -298,13 +320,19 @@ def render_episode(
     peer_latency: int = 3,
     silence_keep_prob: float = 0.25,
     delimiter_mode: str = "continuous",
+    dual_silence: bool = False,
+    short_silence_ticks: int = 1,
     allow_eom_overlap: bool = True,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Render an IR Episode into a verified 8-channel teacher-forced tick dict.
 
     If ``episode.system_context`` is non-empty, it is injected on privileged
-    ``ch0`` (``system_input``) starting at tick 0 before all root spans.
+    ``ch7`` (``system_input``) starting at tick 0 before all root spans.
+    If ``episode.source_meta["system_think"]`` is also non-empty and no existing
+    ``thinking`` span already precedes ``user_input``, an early-start orientation
+    thought ``__sys_think__`` is injected on ``thinking`` depending on
+    ``__system__`` via ``after_fraction(0.65)`` without delaying ``user_input``.
     """
     work_ep = episode
     sys_ctx = (episode.system_context or "").strip()
@@ -319,10 +347,34 @@ def render_episode(
             depends_on=[],
         )
         new_spans: list[Span] = [sys_span]
+        sys_think = str((episode.source_meta or {}).get("system_think") or "").strip()
+        sys_think_id = "__sys_think__"
+        inject_sys_think = (
+            bool(sys_think)
+            and not any(s.id == sys_think_id for s in episode.spans)
+            and not _has_pre_user_thinking(episode.spans)
+        )
+        if inject_sys_think:
+            new_spans.append(
+                Span(
+                    id=sys_think_id,
+                    channel="thinking",
+                    kind="thinking",
+                    content=sys_think,
+                    eom=False,
+                    depends_on=[
+                        Dependency(span_id=sys_id, mode="after_fraction", fraction=0.65)
+                    ],
+                )
+            )
+        linked_first_thinking = False
         for s in episode.spans:
             deps = list(s.depends_on)
             if not deps:
                 deps.append(Dependency(span_id=sys_id, mode="after_end", offset=0))
+            if inject_sys_think and not linked_first_thinking and s.channel == "thinking":
+                deps.append(Dependency(span_id=sys_think_id, mode="after_end", offset=0))
+                linked_first_thinking = True
             new_spans.append(
                 Span(
                     id=s.id,
@@ -351,17 +403,19 @@ def render_episode(
     )
     lengths = {sid: len(ids) for sid, ids in toks.items()}
 
+    # Only overlap the final token when spans actually end with <EOM> (per_turn / bookend_silence).
+    eff_eom_overlap = allow_eom_overlap and (delimiter_mode != "continuous")
     if reschedule or work_ep is not episode:
         schedule_asap(
             work_ep,
             token_lengths=lengths,
             tool_latency=tool_latency,
             peer_latency=peer_latency,
-            allow_eom_overlap=allow_eom_overlap,
+            allow_eom_overlap=eff_eom_overlap,
         )
 
     report = verify_causality(
-        work_ep, token_lengths=lengths, allow_eom_overlap=allow_eom_overlap
+        work_ep, token_lengths=lengths, allow_eom_overlap=eff_eom_overlap
     )
     if not report.ok:
         msgs = "; ".join(f"{v.code}({v.span_id}): {v.message}" for v in report.violations[:5])
@@ -399,6 +453,41 @@ def render_episode(
             ch_idx = OUTPUT_CHANNELS.index(span.channel)
             for offset, tid in enumerate(ids):
                 out_grid[span.start_tick + offset][ch_idx] = tid
+
+    # Optional dual-silence VAD encoding:
+    # - Long/steady-state silence (before first content, during system prompt, or past
+    #   `short_silence_ticks`) stays `silence_id` (200007, sparse on inputs).
+    # - The first `short_silence_ticks` of any gap right after active speech on `user_input`
+    #   (ch0) or prose outputs (`thinking` ch3, `user_output` ch4) becomes `short_silence_id`
+    #   (200011, enters KV so the model sees an ambiguous pause without needing oracle <EOM>).
+    if dual_silence and short_silence_ticks > 0 and total_ticks > 1:
+        sh_id = profile.short_silence_id
+        # user_input (inputs[0])
+        u_idx = INPUT_CHANNELS.index("user_input")
+        seen_u = False
+        gap_u = 0
+        for t in range(total_ticks):
+            v = in_grid[t][u_idx]
+            if v is not None and v != profile.silence_id:
+                seen_u = True
+                gap_u = 0
+            elif seen_u:
+                if gap_u < short_silence_ticks:
+                    in_grid[t][u_idx] = sh_id
+                gap_u += 1
+        # thinking (outputs[0]) and user_output (outputs[1]) — ignore tick-0 opening header
+        for o_idx in (0, 1):
+            seen_o = False
+            gap_o = 0
+            for t in range(total_ticks):
+                v = out_grid[t][o_idx]
+                if t > 0 and v != profile.silence_id:
+                    seen_o = True
+                    gap_o = 0
+                elif seen_o and v == profile.silence_id:
+                    if gap_o < short_silence_ticks:
+                        out_grid[t][o_idx] = sh_id
+                    gap_o += 1
 
     # Supervision mask:
     # - Always supervise every non-silent output token.
@@ -444,6 +533,8 @@ def render_episode(
         "source": episode.source,
         "profile": profile.name,
         "delimiter_mode": delimiter_mode,
+        "dual_silence": dual_silence,
+        "short_silence_ticks": short_silence_ticks if dual_silence else 0,
         "num_ticks": total_ticks,
         "num_non_silent_keys": non_silent_keys,
         "stats": {

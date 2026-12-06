@@ -165,7 +165,10 @@ def build_episode(
     spans: list[Span] = []
     last_input_id: str | None = None
     last_out_id: str | None = None
-    call_id_to_span: dict[str, tuple[str, bool, str]] = {}
+    # Old Gemini logs reused the tool name (e.g. "context") as call_id instead of a UUID;
+    # keep a FIFO queue per raw call_id and mint unique per-episode call_ids ("cid#N").
+    call_id_queues: dict[str, list[tuple[str, bool, str, str]]] = {}
+    call_seq = 0
     has_seen_input = False
 
     def add_span(
@@ -203,16 +206,17 @@ def build_episode(
                 txt = scrub_text(ev["text"])
                 if not txt:
                     continue
-                info = call_id_to_span.get(cid)
+                q = call_id_queues.get(cid)
+                info = q.pop(0) if q else None
                 if info is not None:
-                    call_sid, is_peer, tool_name = info
+                    call_sid, is_peer, tool_name, unique_cid = info
                     if is_peer:
                         sid = add_span("agent_msg_input", "peer_msg", txt, [call_sid])
                     else:
                         sid = add_span(
                             "tool_input",
                             "tool_result",
-                            {"name": tool_name, "call_id": cid or None, "content": txt, "is_error": False},
+                            {"name": tool_name, "call_id": unique_cid or None, "content": txt, "is_error": False},
                             [call_sid],
                         )
                 else:
@@ -220,7 +224,7 @@ def build_episode(
                     sid = add_span(
                         "tool_input",
                         "tool_result",
-                        {"name": "tool", "call_id": cid or None, "content": txt, "is_error": False},
+                        {"name": "tool", "call_id": None, "content": txt, "is_error": False},
                         after,
                     )
                 last_input_id = sid
@@ -279,6 +283,9 @@ def build_episode(
                 after = [last_input_id] if last_input_id else []
                 if last_out_id:
                     after.append(last_out_id)
+                raw_cid = ev.get("call_id") or ""
+                unique_cid = f"{raw_cid}#{call_seq}" if raw_cid else None
+                call_seq += 1
                 if route == "peer":
                     txt = json.dumps({"tool": name, "arguments": args_scrubbed}, ensure_ascii=False)
                     sid = add_span("agent_msg_output", "peer_msg", txt, after)
@@ -288,11 +295,11 @@ def build_episode(
                     sid = add_span(
                         "tool_calls",
                         "tool_call",
-                        {"name": name, "arguments": args_scrubbed, "call_id": ev.get("call_id") or None},
+                        {"name": name, "arguments": args_scrubbed, "call_id": unique_cid},
                         after,
                     )
-                if ev.get("call_id"):
-                    call_id_to_span[ev["call_id"]] = (sid, route == "peer", name)
+                if raw_cid and unique_cid is not None:
+                    call_id_queues.setdefault(raw_cid, []).append((sid, route == "peer", name, unique_cid))
                 last_out_id = sid
 
     if len(spans) < 4:
