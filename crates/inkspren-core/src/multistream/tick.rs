@@ -9,11 +9,11 @@
 
 use std::fmt;
 
-/// All channels: three inputs followed by four outputs.
-pub const CHANNELS: usize = 7;
-/// Input channels, in row order.
-pub const INPUTS: usize = 3;
-/// Output channels, in row order after the inputs.
+/// All channels: three legacy inputs, four outputs, plus privileged `system_input` at ch7.
+pub const CHANNELS: usize = 8;
+/// Input channels (`user_input`, `agent_msg_input`, `tool_input`, `system_input`).
+pub const INPUTS: usize = 4;
+/// Output channels (`thinking`, `user_output`, `agent_msg_output`, `tool_calls`).
 pub const OUTPUTS: usize = 4;
 
 pub const CH_USER_IN: usize = 0;
@@ -23,6 +23,7 @@ pub const CH_THINKING: usize = 3;
 pub const CH_USER_OUT: usize = 4;
 pub const CH_AGENT_OUT: usize = 5;
 pub const CH_TOOL_CALLS: usize = 6;
+pub const CH_SYSTEM_IN: usize = 7;
 
 pub const CHANNEL_NAMES: [&str; CHANNELS] = [
     "user_input",
@@ -32,6 +33,7 @@ pub const CHANNEL_NAMES: [&str; CHANNELS] = [
     "user_output",
     "agent_msg_output",
     "tool_calls",
+    "system_input",
 ];
 
 pub const MAX_CHANNELS: usize = 32;
@@ -103,7 +105,7 @@ impl ChannelLayout {
                 .enumerate()
                 .map(|(i, name)| Channel {
                     name: name.into(),
-                    direction: if i < INPUTS {
+                    direction: if matches!(i, CH_USER_IN | CH_AGENT_IN | CH_TOOL_IN | CH_SYSTEM_IN) {
                         Direction::Input
                     } else {
                         Direction::Output
@@ -236,6 +238,10 @@ impl TickPlan {
 #[derive(Debug)]
 pub struct TickState {
     silence: u32,
+    /// Token IDs that do NOT allocate a shared KV key (always includes `silence`).
+    /// Additional sparse IDs (e.g. short-silence `<sh_sil>`) still run as rows so
+    /// per-channel conv1d states advance, while skipping KV append.
+    sparse_ids: Vec<u32>,
     max_kv: usize,
     window: u32,
     tick: u32,
@@ -262,6 +268,7 @@ impl TickState {
         assert!(window > 0, "attention window must be non-empty");
         Self {
             silence,
+            sparse_ids: vec![silence],
             max_kv,
             window,
             tick: 0,
@@ -270,6 +277,29 @@ impl TickState {
             feedback: vec![silence; layout.outputs().len()],
             layout,
         }
+    }
+
+    /// Configure the set of KV-sparse token IDs (`silence` is always retained).
+    #[must_use]
+    pub fn with_sparse_ids(mut self, ids: impl IntoIterator<Item = u32>) -> Self {
+        for id in ids {
+            if !self.sparse_ids.contains(&id) {
+                self.sparse_ids.push(id);
+            }
+        }
+        self
+    }
+
+    /// Whether `token` skips shared KV append.
+    #[must_use]
+    pub fn is_sparse(&self, token: u32) -> bool {
+        self.sparse_ids.contains(&token)
+    }
+
+    /// Configured KV-sparse token IDs.
+    #[must_use]
+    pub fn sparse_ids(&self) -> &[u32] {
+        &self.sparse_ids
     }
 
     /// Plan one tick without mutating state. Silence tokens never enter the rows
@@ -309,7 +339,7 @@ impl TickState {
         let past_keys = self.keys.len();
         let mut key_count = past_keys;
         for row in &mut rows {
-            if row.token != self.silence {
+            if !self.is_sparse(row.token) {
                 row.key = Some(key_count);
                 key_count += 1;
             }
@@ -447,7 +477,6 @@ impl MsSamplerCfg {
         }
     }
 
-
     /// Sample one token from pre-softcap raw logits (after silence/tool/peer deltas are added).
     /// Returns `(token_id, silence_prob_estimate)`, or `None` for a non-finite logit; this
     /// is the only pass over the row, so it carries the finite check.
@@ -458,7 +487,13 @@ impl MsSamplerCfg {
         silence_id: u32,
     ) -> Option<(u32, f32)> {
         let sil_idx = silence_id as usize;
-        let apply_cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
+        let apply_cap = |x: f32| {
+            if softcap > 0.0 {
+                softcap * (x / softcap).tanh()
+            } else {
+                x
+            }
+        };
 
         if self.temp <= 0.0 {
             // The cap is monotonic, so only a new raw record among the ordinary ids can
@@ -597,7 +632,7 @@ mod tests {
     const SIL: u32 = 4095;
 
     // The published API fixes these widths: three input slots and four outputs.
-    const _: [Option<u32>; 3] = [None; INPUTS];
+    const _: [Option<u32>; 4] = [None; INPUTS];
     const _: [u32; 4] = [0; OUTPUTS];
 
     fn rows_of(plan: &TickPlan) -> Vec<(u32, usize, u32, Option<usize>)> {
@@ -620,7 +655,7 @@ mod tests {
     fn state_with_one_key_per_tick(window: usize, ticks: u32) -> TickState {
         let mut state = TickState::new(SIL, 64, window);
         for i in 0..ticks {
-            tick(&mut state, [Some(100 + i), None, None], [SIL; OUTPUTS]);
+            tick(&mut state, [Some(100 + i), None, None, None], [SIL; OUTPUTS]);
         }
         state
     }
@@ -643,6 +678,7 @@ mod tests {
                 "user_output",
                 "agent_msg_output",
                 "tool_calls",
+                "system_input",
             ]
         );
     }
@@ -650,7 +686,7 @@ mod tests {
     #[test]
     fn first_tick_puts_non_silent_inputs_before_dense_outputs() {
         let state = TickState::new(SIL, 64, 8);
-        let plan = state.plan([Some(10), None, Some(12)]).expect("tick admits");
+        let plan = state.plan([Some(10), None, Some(12), None]).expect("tick admits");
         assert_eq!(plan.tick, 0);
         assert_eq!(plan.first_output, 2);
         assert_eq!(plan.past_keys, 0);
@@ -673,9 +709,9 @@ mod tests {
     #[test]
     fn dense_output_silence_advances_positions_without_keys() {
         let mut state = TickState::new(SIL, 64, 8);
-        tick(&mut state, [Some(10), None, None], [SIL; OUTPUTS]);
+        tick(&mut state, [Some(10), None, None, None], [SIL; OUTPUTS]);
 
-        let plan = state.plan([Some(11), None, None]).expect("tick admits");
+        let plan = state.plan([Some(11), None, None, None]).expect("tick admits");
         assert_eq!(plan.first_output, 1);
         assert_eq!(plan.past_keys, 1);
         assert_eq!(plan.key_count, 2);
@@ -694,13 +730,13 @@ mod tests {
     #[test]
     fn sparse_input_silence_skips_row_key_and_position() {
         let mut state = TickState::new(SIL, 64, 8);
-        let silent = state.plan([Some(SIL), Some(7), None]).expect("tick admits");
+        let silent = state.plan([Some(SIL), Some(7), None, None]).expect("tick admits");
         assert_eq!(silent.first_output, 1);
         assert_eq!(silent.key_count, 1);
         assert_eq!(rows_of(&silent)[0], (7, CH_AGENT_IN, 0, Some(0)));
         state.commit(&silent, [SIL; OUTPUTS]);
 
-        let plan = state.plan([None, None, Some(9)]).expect("tick admits");
+        let plan = state.plan([None, None, Some(9), None]).expect("tick admits");
         assert_eq!(plan.first_output, 1);
         assert_eq!(plan.past_keys, 1);
         assert_eq!(rows_of(&plan)[0], (9, CH_TOOL_IN, 0, Some(1)));
@@ -712,7 +748,7 @@ mod tests {
         tick(&mut state, [None; INPUTS], [21, 22, 23, 24]);
 
         let plan = state
-            .plan([Some(2), Some(3), Some(4)])
+            .plan([Some(2), Some(3), Some(4), Some(5)])
             .expect("tick admits");
         assert_eq!(plan.first_output, INPUTS);
         assert_eq!(plan.past_keys, 0);
@@ -723,10 +759,11 @@ mod tests {
                 (2, CH_USER_IN, 0, Some(0)),
                 (3, CH_AGENT_IN, 0, Some(1)),
                 (4, CH_TOOL_IN, 0, Some(2)),
-                (21, CH_THINKING, 1, Some(3)),
-                (22, CH_USER_OUT, 1, Some(4)),
-                (23, CH_AGENT_OUT, 1, Some(5)),
-                (24, CH_TOOL_CALLS, 1, Some(6)),
+                (5, CH_SYSTEM_IN, 0, Some(3)),
+                (21, CH_THINKING, 1, Some(4)),
+                (22, CH_USER_OUT, 1, Some(5)),
+                (23, CH_AGENT_OUT, 1, Some(6)),
+                (24, CH_TOOL_CALLS, 1, Some(7)),
             ]
         );
         assert!(plan.rows.iter().all(|row| row
@@ -739,10 +776,10 @@ mod tests {
         assert_eq!(
             rows_of(&next),
             [
-                (31, CH_THINKING, 2, Some(7)),
-                (32, CH_USER_OUT, 2, Some(8)),
-                (33, CH_AGENT_OUT, 2, Some(9)),
-                (34, CH_TOOL_CALLS, 2, Some(10)),
+                (31, CH_THINKING, 2, Some(8)),
+                (32, CH_USER_OUT, 2, Some(9)),
+                (33, CH_AGENT_OUT, 2, Some(10)),
+                (34, CH_TOOL_CALLS, 2, Some(11)),
             ]
         );
     }
@@ -763,9 +800,9 @@ mod tests {
     #[test]
     fn admission_failure_leaves_state_untouched() {
         let mut state = TickState::new(SIL, 5, 4);
-        tick(&mut state, [Some(1), Some(2), Some(3)], [SIL; OUTPUTS]);
+        tick(&mut state, [Some(1), Some(2), Some(3), None], [SIL; OUTPUTS]);
 
-        let error = state.plan([Some(4), Some(5), Some(6)]).unwrap_err();
+        let error = state.plan([Some(4), Some(5), Some(6), None]).unwrap_err();
         assert_eq!(
             error,
             KvFull {
@@ -778,12 +815,12 @@ mod tests {
         assert_eq!(state.key_ticks(), [0, 0, 0]);
 
         let fits = state
-            .plan([Some(7), None, Some(8)])
+            .plan([Some(7), None, Some(8), None])
             .expect("two keys still fit");
         assert_eq!((fits.past_keys, fits.key_count), (3, 5));
         state.commit(&fits, [SIL; OUTPUTS]);
 
-        let full = state.plan([Some(9), None, None]).unwrap_err();
+        let full = state.plan([Some(9), None, None, None]).unwrap_err();
         assert_eq!(
             full,
             KvFull {
@@ -799,10 +836,10 @@ mod tests {
     #[test]
     fn planning_is_pure() {
         let mut state = TickState::new(SIL, 64, 4);
-        tick(&mut state, [Some(1), None, None], [11, SIL, SIL, SIL]);
+        tick(&mut state, [Some(1), None, None, None], [11, SIL, SIL, SIL]);
 
-        let first = state.plan([Some(2), None, Some(3)]).expect("tick admits");
-        let second = state.plan([Some(2), None, Some(3)]).expect("tick admits");
+        let first = state.plan([Some(2), None, Some(3), None]).expect("tick admits");
+        let second = state.plan([Some(2), None, Some(3), None]).expect("tick admits");
         assert_eq!(first, second);
         assert_eq!(state.tick(), 1);
         assert_eq!(state.key_ticks(), [0]);
@@ -811,25 +848,25 @@ mod tests {
     #[test]
     fn reset_returns_to_a_fresh_stream() {
         let mut state = TickState::new(SIL, 64, 4);
-        tick(&mut state, [Some(1), Some(2), None], [11, 12, 13, 14]);
-        tick(&mut state, [None, Some(5), None], [SIL; OUTPUTS]);
+        tick(&mut state, [Some(1), Some(2), None, None], [11, 12, 13, 14]);
+        tick(&mut state, [None, Some(5), None, None], [SIL; OUTPUTS]);
         state.reset();
 
         let fresh = TickState::new(SIL, 64, 4);
         assert_eq!(state.tick(), 0);
         assert_eq!(state.key_ticks().len(), 0);
         assert_eq!(
-            state.plan([Some(1), Some(2), None]).expect("tick admits"),
-            fresh.plan([Some(1), Some(2), None]).expect("tick admits")
+            state.plan([Some(1), Some(2), None, None]).expect("tick admits"),
+            fresh.plan([Some(1), Some(2), None, None]).expect("tick admits")
         );
     }
 
     #[test]
     fn resume_adopts_restored_history() {
         let mut state = TickState::new(SIL, 64, 4);
-        state.resume(7, &[5, 5, 6], [1, 0, 2, 3, 3, 3, 3]);
+        state.resume(7, &[5, 5, 6], [1, 0, 2, 3, 3, 3, 3, 0]);
 
-        let plan = state.plan([Some(1), None, Some(2)]).expect("tick admits");
+        let plan = state.plan([Some(1), None, Some(2), None]).expect("tick admits");
         assert_eq!(plan.tick, 7);
         assert_eq!(plan.past_keys, 3);
         assert_eq!(plan.key_count, 5);
@@ -875,7 +912,7 @@ mod tests {
             let plan = state.plan(inputs).expect("tick admits within capacity");
             let mut expected_rows: Vec<(u32, usize, u32, Option<usize>)> = Vec::new();
             let mut key_count = key_ticks.len();
-            for (channel, input) in inputs.iter().enumerate() {
+            for (&channel, input) in state.layout().inputs().iter().zip(&inputs) {
                 let Some(token) = *input else { continue };
                 if token == SIL {
                     continue;
@@ -883,8 +920,7 @@ mod tests {
                 expected_rows.push((token, channel, activity[channel], Some(key_count)));
                 key_count += 1;
             }
-            for (offset, &token) in feedback.iter().enumerate() {
-                let channel = INPUTS + offset;
+            for (&channel, &token) in state.layout().outputs().iter().zip(&feedback) {
                 let key = (token != SIL).then(|| {
                     let key = key_count;
                     key_count += 1;

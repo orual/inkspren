@@ -16,6 +16,19 @@ const INKLING_EOM: u32 = 200010;
 const INKLING_TOOL: u32 = 200049;
 const INKLING_PEER: u32 = 200009;
 
+/// Optional comma-separated extra KV-sparse token IDs (e.g. `INK_MS_SPARSE_IDS=200011`
+/// to make `<sh_sil>` KV-sparse alongside `<l_sil>` for empirical ablations).
+fn env_sparse_ids() -> Vec<u32> {
+    std::env::var("INK_MS_SPARSE_IDS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|tok| tok.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) struct NativeAdapter {
     pub path: String,
     pub spec: BoundAdapter,
@@ -167,7 +180,8 @@ impl Multistream {
             arena,
             prefill,
             tokenizer,
-            clock: TickState::with_layout(silence, cap, EXT, layout),
+            clock: TickState::with_layout(silence, cap, EXT, layout)
+                .with_sparse_ids(env_sparse_ids()),
             scheduling,
             cap,
             broken: false,
@@ -707,7 +721,8 @@ impl MultistreamBackend for Multistream {
         let no_patch = self.no_patch;
         self.install_plan_with_raw(Some((path.to_string(), raw)), &extra, no_patch)
             .map_err(|e| e.to_string())?;
-        self.clock = TickState::with_layout(silence, self.cap, EXT, layout);
+        self.clock = TickState::with_layout(silence, self.cap, EXT, layout)
+            .with_sparse_ids(env_sparse_ids());
         Multistream::reset(self).map_err(|e| e.to_string())
     }
 

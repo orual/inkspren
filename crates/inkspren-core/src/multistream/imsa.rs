@@ -1163,7 +1163,7 @@ mod tests {
             &[6, 64],
             fill(6 * 64 * 4),
         );
-        err(b.build(), "expected shape [7, dim]");
+        err(b.build(), "expected shape [8, dim]");
 
         let mut b = Builder::new();
         b.tensor(
@@ -1172,7 +1172,7 @@ mod tests {
             &[4, 64],
             fill(4 * 64 * 4),
         );
-        err(b.build(), "expected shape [7, dim]");
+        err(b.build(), "expected shape [8, dim]");
 
         let mut b = Builder::new();
         b.tensor(

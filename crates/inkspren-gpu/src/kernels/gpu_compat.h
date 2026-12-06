@@ -671,7 +671,7 @@ __device__ __forceinline__ void ink_gfx10_prep_a_word(
 }
 
 __device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x8 acc) {
-    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    const bool lo_half = __lane_id() < 16u;
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const uint32_t bv = uint32_t(b[p]);
@@ -696,7 +696,7 @@ __device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x
 
 __device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(F16x8 a, F16x8 b, F32x8 c) {
     using F16x2 = _Float16 __attribute__((ext_vector_type(2)));
-    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    const bool lo_half = __lane_id() < 16u;
     uint32_t au[4], bu[4];
     __builtin_memcpy(au, &a, sizeof(au));
     __builtin_memcpy(bu, &b, sizeof(bu));
@@ -751,7 +751,7 @@ template <uint32_t NT, class LoadBPlane>
 __device__ __forceinline__ void ink_wmma_f16_multi(
     WmmaF16Frag a, LoadBPlane &&load_b_plane, F32x8 (&c)[NT]) {
     using F16x2 = _Float16 __attribute__((ext_vector_type(2)));
-    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    const bool lo_half = __lane_id() < 16u;
     uint32_t au[4], alo_r[4], ahi_r[4];
     __builtin_memcpy(au, &a, sizeof(au));
 #pragma unroll
@@ -790,7 +790,7 @@ __device__ __forceinline__ void ink_wmma_f16_multi(
 template <uint32_t NT, class LoadBPlane>
 __device__ __forceinline__ void ink_wmma_s8_multi(
     WmmaS8Frag a, LoadBPlane &&load_b_plane, I32x8 (&acc)[NT]) {
-    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    const bool lo_half = __lane_id() < 16u;
     uint32_t a_lo0, a_hi0, a_lo1, a_hi1;
     ink_gfx10_prep_a_word(uint32_t(a[0]), lo_half, a_lo0, a_hi0);
     ink_gfx10_prep_a_word(uint32_t(a[1]), lo_half, a_lo1, a_hi1);
