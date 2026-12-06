@@ -1188,6 +1188,37 @@ INK_KERNEL(k_moe_post_chunk_prefix) {
     moe_post_chunk<true>(arg<MoeBatchArgs>(packed_args), PB, A, CS, VerifierPrefix::read(packed_args));
 }
 
+struct MsMoePostChunkArgs {
+    uint out_off;
+    int res_off;
+    uint cs_off, convw_off, arena_stride, cs_ch_stride;
+    uint sum_off;
+    uint counts[8];
+    uchar rows[8][36];
+};
+static_assert(sizeof(MsMoePostChunkArgs) == 348);
+
+// Channel-parallel multistream MoE post-conv scan.
+// Grid: (E / 128, 7, 1), block: 128. Replaces up to 240 MoePostBatch launches with 1.
+INK_KERNEL(k_ms_moe_post_chunk) {
+    const auto a = arg<MsMoePostChunkArgs>(packed_args);
+    const uint ch = blockIdx.y;
+    const uint n = a.counts[ch];
+    if (n == 0) return;
+    const uint row = blockIdx.x * blockDim.x + threadIdx.x;
+    float *h = CS + a.cs_off + ch * a.cs_ch_stride + row * 3;
+    const float *w = (const float *) (PB + a.convw_off) + row * 4;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    for (uint k = 0; k < n; ++k) {
+        float *arena = A + size_t(a.rows[ch][k]) * a.arena_stride;
+        const float y = arena[a.sum_off + row];
+        const float conv = moe_post_conv(w, h0, h1, h2, y);
+        h0 = h1; h1 = h2; h2 = y;
+        arena[a.out_off + row] = moe_post_output(arena[a.res_off + row], y, conv);
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2;
+}
+
 // Parallel 4-tap FIR MoE post-conv for prefill (reads sum_off, writes disjoint out_off).
 // Grid: (E / 64, token_count.div_ceil(8), 1), block: 64.
 INK_KERNEL(k_moe_post_par) {

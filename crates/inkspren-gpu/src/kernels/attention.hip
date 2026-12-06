@@ -835,6 +835,127 @@ INK_KERNEL(k_ms_attn) {
     attn_partial<false, false, false, true>(args.attn, blockIdx.x, blockIdx.y,
         PB, A, KV, CS, lds, {}, {}, &args, toks);
 }
+
+struct MsAttnBatchArgs {
+    AttnArgs attn;
+    uint arena_stride, tick, ticks_off, count;
+    uint key_write[8];
+    uint cs_delta[8];
+    uint arena_idx[8];
+};
+static_assert(sizeof(MsAttnBatchArgs) == 248);
+
+// Grid (nsplit, NKV, count), block 128: runs all `count` disjoint channels of one multistream
+// tick in parallel (5x fewer launches and 5x higher GPU occupancy).
+INK_KERNEL(k_ms_attn_batch) {
+    const auto args = arg<MsAttnBatchArgs>(packed_args);
+    const uint r = blockIdx.z;
+    if (r >= args.count) return;
+    MsAttnArgs single;
+    single.attn = args.attn;
+    single.attn.cs_off += args.cs_delta[r];
+    single.key_write = args.key_write[r];
+    single.tick = args.tick;
+    single.ticks_off = args.ticks_off;
+    float *arena = A + size_t(args.arena_idx[r]) * args.arena_stride;
+    __shared__ AttentionLds lds;
+    attn_partial<false, false, false, true>(single.attn, blockIdx.x, blockIdx.y,
+        PB, arena, KV, CS, lds, {}, {}, &single, toks);
+}
+
+struct MsKvPrepareChunkArgs {
+    uint k_base, v_base, cs_off, k_off, v_off;
+    int kdyn_off, vdyn_off;
+    uint kconv_w, vconv_w, gate_off, gstr, istr, arena_stride, cs_ch_stride, key_base;
+    uint counts[8];
+    uint8_t rows[8][36];
+    uint16_t key_delta[8][36];
+};
+static_assert(sizeof(MsKvPrepareChunkArgs) == 956);
+
+// Grid (NKV, 8, 1), block 128: walks each channel's chronological rows in registers for K/V
+// 4-tap conv1d + K-clip / V-RMSNorm + FP16 gate rounding, writes normalized K/V back to the
+// row's arena (for self-attention in k_ms_attn_chunk) and to KV[key_write] for non-idle rows.
+INK_KERNEL(k_ms_kv_prepare_chunk) {
+    const auto args = arg<MsKvPrepareChunkArgs>(packed_args);
+    const uint g = blockIdx.x, ch = blockIdx.y;
+    if (ch >= 8u) return;
+    const uint n = args.counts[ch];
+    if (n == 0u) return;
+    const uint tid = threadIdx.x, c = g * HD + tid;
+    const uint sg = tid >> 5, lane = tid & 31;
+    float *kh = CS + args.cs_off + ch * args.cs_ch_stride + c * 3;
+    float *vh = kh + NKV * HD * 3;
+    ConvTaps kt = ConvTaps::load(kh), vt = ConvTaps::load(vh);
+    const float scale = args.kdyn_off >= 0 ? 1.0f / 3.0f : 0.4472135954999579f;
+    __shared__ float red[4][8];
+    for (uint s = 0; s < n; ++s) {
+        float *arena = A + size_t(args.rows[ch][s]) * args.arena_stride;
+        for (int h = 0; h < 3; ++h) {
+            float &gate = arena[args.gate_off + (g * 3 + h) * HD + tid];
+            gate = __half2float(__float2half_rn(gate));
+        }
+        const float kx = conv_kv(arena, PB, args.k_off, args.kconv_w, args.kdyn_off, g, c, scale, kt);
+        const float vx = conv_kv(arena, PB, args.v_off, args.vconv_w, args.vdyn_off, g, c, scale, vt);
+        reduce_kv(kx, vx, red, sg, lane);
+        __syncthreads();
+        const auto [k, v] = normalize_kv(kx, vx, red);
+        arena[args.k_off + c] = k;
+        arena[args.v_off + c] = v;
+        const uint16_t kd = args.key_delta[ch][s];
+        if (kd != 0xFFFFu) {
+            const uint idx = args.key_base + uint(kd);
+            const uint at = g * args.gstr + idx * args.istr + tid;
+            KV[args.k_base + at] = __float2half_rn(k);
+            KV[args.v_base + at] = __float2half_rn(v);
+        }
+        __syncthreads();
+    }
+    kt.store(kh);
+    vt.store(vh);
+}
+
+struct MsAttnChunkArgs {
+    AttnArgs attn;
+    uint arena_stride, ticks_off, total_rows, base_past_keys, base_first_pos, base_tick;
+    float tau[36];
+    uint16_t d_past_keys[36];
+    uint16_t d_first_pos[36];
+    uint16_t d_tick[36];
+    uint16_t partition[36];
+    uint8_t row_tick[240];
+};
+static_assert(sizeof(MsAttnChunkArgs) == 832);
+
+// Grid (total_rows, max_nsplit, NKV), block 128: runs all rows across all T<=36 ticks in a
+// single launch after k_ms_kv_prepare_chunk, preserving exact per-tick causality.
+INK_KERNEL(k_ms_attn_chunk) {
+    const auto &args = arg_view<MsAttnChunkArgs>(packed_args);
+    const uint row = blockIdx.x, sp = blockIdx.y, g = blockIdx.z;
+    if (row >= args.total_rows) return;
+    const uint t = args.row_tick[row];
+    const uint part = args.partition[t];
+    const uint nsplit = part & 0xfu;
+    if (sp >= nsplit) return;
+    MsAttnArgs single;
+    single.attn = args.attn;
+    const uint past = args.base_past_keys + uint(args.d_past_keys[t]);
+    const uint first = args.base_first_pos + uint(args.d_first_pos[t]);
+    single.attn.pos = past;
+    single.attn.first_pos = first;
+    single.attn.nkeys = past - first + 1u;
+    single.attn.tau = args.tau[t];
+    single.attn.kps = part & ~0xfu;
+    single.attn.nsplit = nsplit;
+    single.attn.ring = 0u;
+    single.key_write = UINT32_MAX;
+    single.tick = args.base_tick + uint(args.d_tick[t]);
+    single.ticks_off = args.ticks_off;
+    float *arena = A + size_t(args.total_rows - 1u - row) * args.arena_stride;
+    __shared__ AttentionLds lds;
+    attn_partial<true, false, false, true>(single.attn, sp, g,
+        PB, arena, KV, CS, lds, {}, {}, &single, toks);
+}
 #endif
 
 struct SharedAttentionArgs {

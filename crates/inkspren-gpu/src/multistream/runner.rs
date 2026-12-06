@@ -92,6 +92,25 @@ pub(crate) fn run(args: MultistreamRun, options: &Opts) -> Result<()> {
         );
         return Ok(());
     }
+    if args.dump_daemon {
+        return run_dump_daemon(&mut engine);
+    }
+    if let Some(ref dump_path) = args.dump_features {
+        let script_path = args.tick_script.as_deref().ok_or_else(|| {
+            MultistreamGpuError::InvalidChannelLayout {
+                detail: "--dump-features requires --tick-script <episodes.jsonl>".into(),
+            }
+        })?;
+        return run_dump_features(&mut engine, script_path, dump_path, options.max_ticks);
+    }
+    if let Some(ref cut_path) = args.dump_lora_cut {
+        let script_path = args.tick_script.as_deref().ok_or_else(|| {
+            MultistreamGpuError::InvalidChannelLayout {
+                detail: "--dump-lora-cut requires --tick-script <episodes.jsonl>".into(),
+            }
+        })?;
+        return run_dump_lora_cut(&mut engine, script_path, cut_path, options.max_ticks);
+    }
     let mut driver = Driver::new(engine, options.max_ticks);
     let input: Box<dyn BufRead> = match &args.tick_script {
         Some(path) if path.as_os_str() != "-" => Box::new(BufReader::new(open(path)?)),
@@ -133,6 +152,548 @@ fn open(path: &Path) -> Result<File> {
         }
         .into()
     })
+}
+
+/// Teacher-forced episode runner that dumps exact pre-head `f32[E]` hidden vectors for every
+/// supervised output row into a binary `.msfeat` shard (`MSFT0001`).
+fn run_dump_features(
+    engine: &mut Multistream,
+    script_path: &Path,
+    out_path: &Path,
+    max_ticks_opt: Option<u32>,
+) -> Result<()> {
+    use std::io::{BufWriter, Seek, SeekFrom};
+    use std::time::Instant;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = open(script_path)?;
+    let reader = BufReader::new(file);
+    let out_file = File::create(out_path)?;
+    let mut out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+
+    let hidden_dim: u32 = crate::model::E as u32;
+    out.write_all(b"MSFT0001")?;
+    out.write_all(&hidden_dim.to_le_bytes())?;
+    out.write_all(&0u32.to_le_bytes())?; // placeholder for n_rows
+
+    let output_channels: Vec<u8> = engine.layout().outputs().iter().map(|&c| c as u8).collect();
+    let n_in = engine.layout().inputs().len();
+    let n_out = output_channels.len();
+    let sil = engine.report_config()["silence_id"].as_u64().unwrap_or(200007) as u32;
+    let max_kv = engine.report_config()["max_kv"].as_u64().unwrap_or(8192) as usize;
+
+    let t0 = Instant::now();
+    let mut total_rows: u32 = 0;
+    let mut total_ticks: u64 = 0;
+    let mut ep_count: u32 = 0;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ep: Value = serde_json::from_str(trimmed).map_err(|source| {
+            MultistreamGpuError::ScriptLineInvalidJson {
+                line: line_idx + 1,
+                source,
+            }
+        })?;
+        let ep_id = ep.get("id").and_then(Value::as_str).unwrap_or("episode");
+        let ticks = ep
+            .get("ticks")
+            .and_then(Value::as_array)
+            .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                line: line_idx + 1,
+                field: "ticks",
+            })?;
+
+        if ep_count > 0 {
+            engine.reset()?;
+        }
+        let mut ep_rows: u32 = 0;
+        let mut ep_ticks: u32 = 0;
+        let tick_limit = max_ticks_opt.map_or(ticks.len(), |m| ticks.len().min(m as usize));
+
+        let chunk_ticks_cap: usize = std::env::var("INK_MS_CHUNK_TICKS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+            .clamp(1, 36);
+        let max_rows_per_chunk: usize = 240;
+        let max_row_per_tick = n_in + n_out;
+        let mut cur_kv: usize = 0;
+
+        let mut t_idx = 0usize;
+        while t_idx < tick_limit {
+            let mut chunk_io: Vec<(Vec<Option<u32>>, Vec<u32>)> = Vec::new();
+            let mut chunk_sup: Vec<Vec<bool>> = Vec::new();
+            let mut est_rows = 0usize;
+            let mut est_kv = cur_kv;
+            while t_idx < tick_limit
+                && chunk_io.len() < chunk_ticks_cap
+                && est_rows + max_row_per_tick <= max_rows_per_chunk
+                && est_kv + max_row_per_tick < max_kv
+            {
+                let tick_val = &ticks[t_idx];
+                let in_arr = tick_val
+                    .get("inputs")
+                    .and_then(Value::as_array)
+                    .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                        line: line_idx + 1,
+                        field: "inputs",
+                    })?;
+                let teach_arr = tick_val
+                    .get("teacher")
+                    .and_then(Value::as_array)
+                    .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                        line: line_idx + 1,
+                        field: "teacher",
+                    })?;
+                let sup_arr = tick_val
+                    .get("supervised")
+                    .and_then(Value::as_array)
+                    .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                        line: line_idx + 1,
+                        field: "supervised",
+                    })?;
+                if in_arr.len() != n_in || teach_arr.len() != n_out || sup_arr.len() != n_out {
+                    return Err(MultistreamGpuError::TickAxisMismatch.into());
+                }
+                let inputs: Vec<Option<u32>> = in_arr
+                    .iter()
+                    .map(|v| {
+                        if v.is_null() {
+                            None
+                        } else {
+                            v.as_u64().map(|x| x as u32)
+                        }
+                    })
+                    .collect();
+                let teacher: Vec<u32> = teach_arr
+                    .iter()
+                    .map(|v| v.as_u64().unwrap_or(sil as u64) as u32)
+                    .collect();
+                let supervised: Vec<bool> = sup_arr
+                    .iter()
+                    .map(|v| v.as_bool().unwrap_or(false))
+                    .collect();
+                est_rows += inputs.iter().filter(|x| x.is_some()).count() + n_out;
+                est_kv += max_row_per_tick;
+                chunk_io.push((inputs, teacher));
+                chunk_sup.push(supervised);
+                t_idx += 1;
+            }
+            if chunk_io.is_empty() {
+                break;
+            }
+            let results = if chunk_io.len() == 1 {
+                match engine.step_teacher_hidden(&chunk_io[0].0, &chunk_io[0].1) {
+                    Ok(pair) => vec![pair],
+                    Err(err) => {
+                        eprintln!(
+                            "[ms_tap] stopping episode {ep_id} at tick {t_idx} (max_kv={max_kv}): {err}"
+                        );
+                        engine.reset()?;
+                        break;
+                    }
+                }
+            } else {
+                match engine.step_chunk_hidden(&chunk_io) {
+                    Ok(pairs) => pairs,
+                    Err(err) => {
+                        eprintln!(
+                            "[ms_tap] stopping episode {ep_id} at tick {t_idx} (max_kv={max_kv}): {err}"
+                        );
+                        engine.reset()?;
+                        break;
+                    }
+                }
+            };
+            for (((_, teacher), supervised), (receipt, hiddens)) in
+                chunk_io.iter().zip(chunk_sup.iter()).zip(results.iter())
+            {
+                ep_ticks += 1;
+                total_ticks += 1;
+                cur_kv = receipt.n_kv;
+                for slot in 0..n_out {
+                    if !supervised[slot] {
+                        continue;
+                    }
+                    let h = &hiddens[slot];
+                    out.write_all(&ep_count.to_le_bytes())?;
+                    out.write_all(&receipt.tick.to_le_bytes())?;
+                    out.write_all(&[output_channels[slot], slot as u8, 0, 0])?;
+                    out.write_all(&teacher[slot].to_le_bytes())?;
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            h.as_ptr() as *const u8,
+                            h.len() * size_of::<f32>(),
+                        )
+                    };
+                    out.write_all(bytes)?;
+                    total_rows += 1;
+                    ep_rows += 1;
+                }
+            }
+            if cur_kv + max_row_per_tick >= max_kv {
+                eprintln!(
+                    "[ms_tap] reached KV cap ({}/{}) on {ep_id} at tick {t_idx}",
+                    cur_kv, max_kv
+                );
+                break;
+            }
+        }
+        ep_count += 1;
+        let secs = t0.elapsed().as_secs_f64().max(1e-6);
+        eprintln!(
+            "[ms_tap] ep={ep_count} id={ep_id} ticks={ep_ticks} rows={ep_rows} total_rows={total_rows} speed={:.1} ticks/s",
+            total_ticks as f64 / secs
+        );
+    }
+
+    out.flush()?;
+    let mut inner = out.into_inner().map_err(|e| e.into_error())?;
+    inner.seek(SeekFrom::Start(12))?;
+    inner.write_all(&total_rows.to_le_bytes())?;
+    inner.flush()?;
+    eprintln!(
+        "[ms_tap] DONE: {ep_count} episodes, {total_ticks} ticks, {total_rows} supervised rows -> {} ({:.2}s)",
+        out_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Teacher-forced episode runner that dumps compact FP16 Layer-23 pre-`wo` cut shards (`.mscut`,
+/// magic `MSCT0001`) for Stage 2 joint Layer-23 backbone LoRA + readout training on GPU 0.
+fn run_dump_lora_cut(
+    engine: &mut Multistream,
+    script_path: &Path,
+    out_path: &Path,
+    max_ticks_opt: Option<u32>,
+) -> Result<()> {
+    use std::io::{BufWriter, Seek, SeekFrom};
+    use std::time::Instant;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = open(script_path)?;
+    let reader = BufReader::new(file);
+    let out_file = File::create(out_path)?;
+    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, out_file);
+
+    // Header (24 bytes): MSCT0001 | layer(u32) | n_bank(u32) | n_episodes(u32) | n_rows(u32)
+    out.write_all(b"MSCT0001")?;
+    out.write_all(&23u32.to_le_bytes())?;
+    out.write_all(&0u32.to_le_bytes())?; // patched with observed n_bank
+    out.write_all(&0u32.to_le_bytes())?; // patched with ep_count
+    out.write_all(&0u32.to_le_bytes())?; // patched with total_rows
+
+    let n_in = engine.layout().inputs().len();
+    let n_out = engine.layout().outputs().len();
+    let out_ch_to_slot: std::collections::HashMap<usize, u8> = engine
+        .layout()
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(|(slot, &ch)| (ch, slot as u8))
+        .collect();
+    let sil = engine.report_config()["silence_id"].as_u64().unwrap_or(200007) as u32;
+    let max_kv = engine.report_config()["max_kv"].as_u64().unwrap_or(8192) as usize;
+
+    let f32_to_f16_bits = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let mant = bits & 0x007F_FFFF;
+        if exp == 0xFF {
+            return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        if new_exp <= 0 {
+            if new_exp < -10 {
+                return sign;
+            }
+            let m = (mant | 0x0080_0000) >> (1 - new_exp);
+            return sign | ((m + 0x1000) >> 13) as u16;
+        }
+        let rounded = mant + 0x1000;
+        if (rounded & 0x0080_0000) != 0 {
+            sign | (((new_exp + 1) as u16) << 10)
+        } else {
+            sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+        }
+    };
+
+    let mut f16_buf: Vec<u16> = Vec::with_capacity(3072 + 2304 * 8);
+    let write_f16_slice = |out: &mut BufWriter<File>, vals: &[f32], buf: &mut Vec<u16>| -> io::Result<()> {
+        buf.clear();
+        buf.extend(vals.iter().map(|&v| f32_to_f16_bits(v)));
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * size_of::<u16>())
+        };
+        out.write_all(bytes)
+    };
+
+    let t0 = Instant::now();
+    let mut total_rows: u32 = 0;
+    let mut total_ticks: u64 = 0;
+    let mut ep_count: u32 = 0;
+    let mut observed_n_bank: u32 = 0;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ep: Value = serde_json::from_str(trimmed).map_err(|source| {
+            MultistreamGpuError::ScriptLineInvalidJson {
+                line: line_idx + 1,
+                source,
+            }
+        })?;
+        let ep_id = ep.get("id").and_then(Value::as_str).unwrap_or("episode");
+        let ticks = ep
+            .get("ticks")
+            .and_then(Value::as_array)
+            .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                line: line_idx + 1,
+                field: "ticks",
+            })?;
+
+        if ep_count > 0 {
+            engine.reset()?;
+        }
+        let mut ep_rows: u32 = 0;
+        let mut ep_ticks: u32 = 0;
+        let tick_limit = max_ticks_opt.map_or(ticks.len(), |m| ticks.len().min(m as usize));
+
+        let chunk_ticks_cap: usize = std::env::var("INK_MS_CHUNK_TICKS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+            .clamp(1, 36);
+        let max_rows_per_chunk: usize = 240;
+        let max_row_per_tick = n_in + n_out;
+        let mut cur_kv: usize = 0;
+
+        let mut t_idx = 0usize;
+        while t_idx < tick_limit {
+            let mut chunk_io: Vec<(Vec<Option<u32>>, Vec<u32>)> = Vec::new();
+            let mut chunk_sup: Vec<Vec<bool>> = Vec::new();
+            let mut est_rows = 0usize;
+            let mut est_kv = cur_kv;
+            while t_idx < tick_limit
+                && chunk_io.len() < chunk_ticks_cap
+                && est_rows + max_row_per_tick <= max_rows_per_chunk
+                && est_kv + max_row_per_tick < max_kv
+            {
+                let tick_val = &ticks[t_idx];
+                let in_arr = tick_val
+                    .get("inputs")
+                    .and_then(Value::as_array)
+                    .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                        line: line_idx + 1,
+                        field: "inputs",
+                    })?;
+                let teach_arr = tick_val
+                    .get("teacher")
+                    .and_then(Value::as_array)
+                    .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                        line: line_idx + 1,
+                        field: "teacher",
+                    })?;
+                let sup_arr = tick_val
+                    .get("supervised")
+                    .and_then(Value::as_array)
+                    .ok_or(MultistreamGpuError::ScriptLineInvalidField {
+                        line: line_idx + 1,
+                        field: "supervised",
+                    })?;
+                if in_arr.len() != n_in || teach_arr.len() != n_out || sup_arr.len() != n_out {
+                    return Err(MultistreamGpuError::TickAxisMismatch.into());
+                }
+                let inputs: Vec<Option<u32>> = in_arr
+                    .iter()
+                    .map(|v| if v.is_null() { None } else { v.as_u64().map(|x| x as u32) })
+                    .collect();
+                let teacher: Vec<u32> = teach_arr
+                    .iter()
+                    .map(|v| v.as_u64().unwrap_or(sil as u64) as u32)
+                    .collect();
+                let supervised: Vec<bool> = sup_arr
+                    .iter()
+                    .map(|v| v.as_bool().unwrap_or(false))
+                    .collect();
+                est_rows += inputs.iter().filter(|x| x.is_some()).count() + n_out;
+                est_kv += max_row_per_tick;
+                chunk_io.push((inputs, teacher));
+                chunk_sup.push(supervised);
+                t_idx += 1;
+            }
+            if chunk_io.is_empty() {
+                break;
+            }
+            let results = if chunk_io.len() == 1 {
+                match engine.step_teacher_l23_cut(&chunk_io[0].0, &chunk_io[0].1) {
+                    Ok(pair) => vec![pair],
+                    Err(err) => {
+                        eprintln!(
+                            "[ms_cut] stopping episode {ep_id} at tick {t_idx} (max_kv={max_kv}): {err}"
+                        );
+                        engine.reset()?;
+                        break;
+                    }
+                }
+            } else {
+                match engine.step_chunk_l23_cut(&chunk_io) {
+                    Ok(pairs) => pairs,
+                    Err(err) => {
+                        eprintln!(
+                            "[ms_cut] stopping episode {ep_id} at tick {t_idx} (max_kv={max_kv}): {err}"
+                        );
+                        engine.reset()?;
+                        break;
+                    }
+                }
+            };
+            for (((_, teacher), supervised), (receipt, cuts)) in
+                chunk_io.iter().zip(chunk_sup.iter()).zip(results.iter())
+            {
+                ep_ticks += 1;
+                total_ticks += 1;
+                cur_kv = receipt.n_kv;
+                for (row_meta, cut) in receipt.rows.iter().zip(cuts.iter()) {
+                    let n_bank = cut.bank.len() as u32;
+                    if observed_n_bank == 0 {
+                        observed_n_bank = n_bank;
+                    }
+                    let slot = out_ch_to_slot.get(&row_meta.channel).copied().unwrap_or(255u8);
+                    let is_sup = if slot != 255 && supervised[slot as usize] { 1u8 } else { 0u8 };
+                    let tgt = if slot != 255 { teacher[slot as usize] } else { sil };
+                    out.write_all(&ep_count.to_le_bytes())?;
+                    out.write_all(&receipt.tick.to_le_bytes())?;
+                    out.write_all(&[row_meta.channel as u8, slot, is_sup, 0u8])?;
+                    out.write_all(&tgt.to_le_bytes())?;
+                    out.write_all(&n_bank.to_le_bytes())?;
+                    out.write_all(&0u32.to_le_bytes())?;
+                    write_f16_slice(&mut out, &cut.input_wo, &mut f16_buf)?;
+                    write_f16_slice(&mut out, &cut.raw_wo, &mut f16_buf)?;
+                    write_f16_slice(&mut out, &cut.attention_residual, &mut f16_buf)?;
+                    for b in &cut.bank {
+                        write_f16_slice(&mut out, b, &mut f16_buf)?;
+                    }
+                    total_rows += 1;
+                    ep_rows += 1;
+                }
+            }
+            if cur_kv + max_row_per_tick >= max_kv {
+                break;
+            }
+        }
+        ep_count += 1;
+        let secs = t0.elapsed().as_secs_f64().max(1e-6);
+        eprintln!(
+            "[ms_cut] ep={ep_count} id={ep_id} ticks={ep_ticks} rows={ep_rows} total_rows={total_rows} speed={:.1} ticks/s",
+            total_ticks as f64 / secs
+        );
+    }
+
+    out.flush()?;
+    let mut inner = out.into_inner().map_err(|e| e.into_error())?;
+    inner.seek(SeekFrom::Start(12))?;
+    inner.write_all(&observed_n_bank.to_le_bytes())?;
+    inner.write_all(&ep_count.to_le_bytes())?;
+    inner.write_all(&total_rows.to_le_bytes())?;
+    inner.flush()?;
+    eprintln!(
+        "[ms_cut] DONE: {ep_count} episodes, {total_ticks} ticks, {total_rows} active rows (n_bank={observed_n_bank}) -> {} ({:.2}s)",
+        out_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Persistent resident daemon: loads the IQ3 model ONCE on GPU 1 and services JSONL
+/// `dump_features`, `dump_lora_cut`, `swap_adapter`, and `quit` commands on stdin/stdout
+/// with zero model reloads between passes or shards.
+fn run_dump_daemon(engine: &mut Multistream) -> Result<()> {
+    use inkspren_core::multistream::webui::MultistreamBackend;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    writeln!(out, "{}", json!({"ready": true}))?;
+    out.flush()?;
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                writeln!(out, "{}", json!({"ok": false, "error": e.to_string()}))?;
+                out.flush()?;
+                continue;
+            }
+        };
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        match cmd {
+            "quit" => {
+                writeln!(out, "{}", json!({"ok": true, "quit": true}))?;
+                out.flush()?;
+                break;
+            }
+            "swap_adapter" => {
+                let path = req.get("path").and_then(Value::as_str).unwrap_or("");
+                match engine.swap_adapter(path) {
+                    Ok(()) => writeln!(out, "{}", json!({"ok": true, "adapter": path}))?,
+                    Err(e) => writeln!(out, "{}", json!({"ok": false, "error": e}))?,
+                }
+                out.flush()?;
+            }
+            "dump_features" | "dump_lora_cut" => {
+                let script = req.get("script").and_then(Value::as_str).unwrap_or("");
+                let dst = req.get("out").and_then(Value::as_str).unwrap_or("");
+                let max_ticks = req
+                    .get("max_ticks")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as u32);
+                engine.reset()?;
+                let res = if cmd == "dump_features" {
+                    run_dump_features(engine, Path::new(script), Path::new(dst), max_ticks)
+                } else {
+                    run_dump_lora_cut(engine, Path::new(script), Path::new(dst), max_ticks)
+                };
+                match res {
+                    Ok(()) => writeln!(out, "{}", json!({"ok": true, "out": dst}))?,
+                    Err(e) => writeln!(out, "{}", json!({"ok": false, "error": e.to_string()}))?,
+                }
+                out.flush()?;
+            }
+            other => {
+                writeln!(out, "{}", json!({"ok": false, "error": format!("unknown cmd {other:?}")}))?;
+                out.flush()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 

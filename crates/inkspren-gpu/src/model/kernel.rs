@@ -71,6 +71,7 @@ kernels! {
     Q4RouteSparse => "k_q4_route_sparse",
     MoeDownBatch => "k_moe_down_batch",
     MoePostBatch => "k_moe_post_batch",
+    MsMoePostChunk => "k_ms_moe_post_chunk",
 
     // `attention.module`
     Attn => "k_attn",
@@ -79,12 +80,16 @@ kernels! {
     WholeAttnCombine => "k_whole_attn_combine",
     AttnShared => "k_attn_shared",
     MsAttn => "k_ms_attn",
+    MsAttnBatch => "k_ms_attn_batch",
+    MsKvPrepareChunk => "k_ms_kv_prepare_chunk",
+    MsAttnChunk => "k_ms_attn_chunk",
 
     // Fast generation modules
     CtrlNormB1 => "k_ctrl_norm_b1",
     CtrlNormRow => "k_ctrl_norm_row",
     CtrlPostNorm => "k_ctrl_post_norm",
     AttnPostChunk => "k_attn_post_chunk",
+    MsAttnPostChunk => "k_ms_attn_post_chunk",
     AttnPostPar => "k_attn_post_par",
     AttnPostCs => "k_attn_post_cs",
     AttnCombineChunk => "k_attn_combine_chunk",

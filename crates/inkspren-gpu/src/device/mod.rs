@@ -98,6 +98,7 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::Q4RouteSparse,
             KernelId::MoeDownBatch,
             KernelId::MoePostBatch,
+            KernelId::MsMoePostChunk,
         ],
     ),
     (
@@ -125,7 +126,7 @@ const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")),
-        &[KernelId::AttnPostChunk, KernelId::AttnPostPar, KernelId::AttnPostCs],
+        &[KernelId::AttnPostChunk, KernelId::MsAttnPostChunk, KernelId::AttnPostPar, KernelId::AttnPostCs],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.module")),
@@ -607,6 +608,7 @@ pub(super) struct Device {
     pub stream: Arc<Stream>,
     ctx: Arc<Context>,
     sysfs: PathBuf,
+    has_wmma: bool,
     functions: Kernels,
     weights: WeightStorage,
     reload_key: Option<reload::PlacementKey>,
@@ -856,6 +858,7 @@ impl Device {
         let prefill_width = prefill.width();
         let ctx = crate::driver::new_context(ordinal)?;
         let sysfs = crate::driver::validate_device(&ctx)?;
+        let has_wmma = crate::driver::has_wmma(&ctx);
         let reload_key = placement.plan(model, &sysfs)?;
         let previous = placement.previous(reload_key.as_ref());
         let stream = ctx.new_stream()?;
@@ -884,7 +887,7 @@ impl Device {
             let q4_dense = !model.uses_packed_iq() && prefill.is_fast();
             #[cfg(not(feature = "q4"))]
             let q4_dense = false;
-            (iq3_dense || q4_dense).then_some((
+            (has_wmma && (iq3_dense || q4_dense)).then_some((
                 include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.module")).as_slice(),
                 [KernelId::MvQkWmma].as_slice(),
             ))
@@ -1055,6 +1058,7 @@ impl Device {
                 stream: Arc::clone(&stream),
                 ctx,
                 sysfs,
+                has_wmma,
                 functions,
                 weights,
                 reload_key,
@@ -1851,6 +1855,10 @@ impl Device {
         self.functions.get(KernelId::MvQkWmma).is_some()
     }
 
+    pub(super) fn has_wmma(&self) -> bool {
+        self.has_wmma
+    }
+
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn prefill_graph_mut(&mut self) -> Option<&mut super::prefill_graph::Cache> {
         self.wide.as_mut()?.graph.as_mut()
@@ -1940,10 +1948,16 @@ impl Device {
         &mut self,
         rows: std::ops::Range<usize>,
         args: &multistream::Embed,
+        iq4_xs: bool,
     ) -> Result<()> {
         let ad = self.implants.imsa().ok_or(crate::MultistreamGpuError::MissingAdapter)?;
         let mut dst = self.act.slice_mut(rows);
-        let mut call = self.stream.launch_builder(&ad.kernels.embed);
+        let kernel = if iq4_xs {
+            &ad.kernels.embed_iq4_xs
+        } else {
+            &ad.kernels.embed
+        };
+        let mut call = self.stream.launch_builder(kernel);
         call.arg(self.embedding.tile())
             .arg(&self.pb)
             .arg(&mut dst)
@@ -2927,6 +2941,18 @@ impl Device {
         )?;
         self.functions
             .bind(KernelId::MsAttn, module.load_function(KernelId::MsAttn.name())?);
+        self.functions.bind(
+            KernelId::MsAttnBatch,
+            module.load_function(KernelId::MsAttnBatch.name())?,
+        );
+        self.functions.bind(
+            KernelId::MsKvPrepareChunk,
+            module.load_function(KernelId::MsKvPrepareChunk.name())?,
+        );
+        self.functions.bind(
+            KernelId::MsAttnChunk,
+            module.load_function(KernelId::MsAttnChunk.name())?,
+        );
         Ok(())
     }
 

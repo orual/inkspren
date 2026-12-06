@@ -33,6 +33,18 @@ pub(crate) struct MultistreamArgs {
     #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) tick_script: Option<PathBuf>,
+    /// Teacher-forced episode JSONL feature dump path (`.msfeat`) for fast GPU adapter training (Linux).
+    #[cfg(target_os = "linux")]
+    #[facet(args::named, default)]
+    pub(crate) dump_features: Option<PathBuf>,
+    /// Teacher-forced Layer-23 backbone LoRA cut dump path (`.mscut`) for Stage 2 2-GPU training (Linux).
+    #[cfg(target_os = "linux")]
+    #[facet(args::named, default)]
+    pub(crate) dump_lora_cut: Option<PathBuf>,
+    /// Keep model permanently resident and accept JSONL dump/swap_adapter commands on stdin (Linux).
+    #[cfg(target_os = "linux")]
+    #[facet(args::named, default)]
+    pub(crate) dump_daemon: bool,
     /// Run the base model without an adapter; cannot be combined with --adapter (Linux).
     #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
@@ -72,6 +84,9 @@ impl From<MultistreamArgs> for inkspren_core::MultistreamRun {
     fn from(args: MultistreamArgs) -> Self {
         Self {
             tick_script: args.tick_script,
+            dump_features: args.dump_features,
+            dump_lora_cut: args.dump_lora_cut,
+            dump_daemon: args.dump_daemon,
             base: args.base,
             layout: args.layout,
             scheduling: args.scheduling.map(Into::into),

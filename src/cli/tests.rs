@@ -241,7 +241,7 @@ fn multistream_args_need_an_adapter_or_base() {
     let parsed = layers(&["multistream", "--base"], &[], None);
     let options = startup_options("multistream", &parsed).unwrap();
     assert_eq!(options.port, 8765, "a WebUI command's default port");
-    let base = MultistreamArgs { tick_script: None, base: true, layout: None, scheduling: None, device: None, webui: false };
+    let base = MultistreamArgs { tick_script: None, dump_features: None, dump_lora_cut: None, dump_daemon: false, base: true, layout: None, scheduling: None, device: None, webui: false };
     assert_eq!(base.validate(&options, &parsed), Ok(()));
     assert_eq!(base.validate(&options, &layers(&["multistream", "--adapter", "a.imsa"], &[], None)), Err(UsageError::BaseAndAdapter));
     let bare = MultistreamArgs { base: false, ..base.clone() };

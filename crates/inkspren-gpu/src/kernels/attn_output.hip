@@ -40,6 +40,40 @@ INK_KERNEL(k_attn_post_chunk_prefix) {
     attn_post_chunk<true>(arg<AttnPostArgs>(packed_args), PB, A, CS, VerifierPrefix::read(packed_args));
 }
 
+struct MsPostChunkArgs {
+    uint out_off;
+    int res_off;
+    uint cs_off, convw_off, arena_stride, cs_ch_stride;
+    uint sum_off;
+    uint counts[8];
+    uchar rows[8][36];
+};
+static_assert(sizeof(MsPostChunkArgs) == 348);
+
+// Channel-parallel multistream attention post-conv scan.
+// Grid: (E / 256, 7, 1), block: 256. Each channel keeps its 3 conv taps in registers across
+// all ticks in the chunk and writes CS once at the end (replaces up to 240 launches with 1).
+INK_KERNEL(k_ms_attn_post_chunk) {
+    const auto a = arg<MsPostChunkArgs>(packed_args);
+    const uint ch = blockIdx.y;
+    const uint n = a.counts[ch];
+    if (n == 0) return;
+    const uint row = blockIdx.x * blockDim.x + threadIdx.x;
+    float *h = CS + a.cs_off + ch * a.cs_ch_stride + row * 3;
+    const float *w = (const float *) (PB + a.convw_off) + row * 4;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    for (uint k = 0; k < n; ++k) {
+        float *arena = A + size_t(a.rows[ch][k]) * a.arena_stride;
+        const float y = arena[a.out_off + row];
+        const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+        h0 = h1; h1 = h2; h2 = y;
+        float o = (y + conv) * 0.4472135954999579f;
+        if (a.res_off >= 0) o += arena[a.res_off + row];
+        arena[a.out_off + row] = o;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2;
+}
+
 struct AttnPostParArgs {
     uint in_off, out_off;
     int res_off;

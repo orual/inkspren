@@ -48,6 +48,7 @@ mod controller;
 mod loopcd;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
+pub(crate) use multistream::Layer23CutRow;
 mod packed_dense;
 mod tail;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -355,7 +356,7 @@ impl<'a> Step<'a> {
                 kv,
             )
         };
-        let tensor = rows >= 16;
+        let tensor = self.device.has_wmma() && rows >= 16;
         let (history, current, grid) = if tensor {
             (
                 KernelId::PagedTensorHistory,
@@ -849,12 +850,14 @@ impl<'a> Step<'a> {
                 }
             }
             #[cfg(feature = "rocm")]
-            let use_wmma_fold = rows >= 16
+            let use_wmma_fold = device.has_wmma()
+                && rows >= 16
                 && !independent
                 && pool.mode == super::cache::pager::wht::Mode::Kv4
                 && sparse.is_none_or(|a| (a.use_centroids & 1) == 0);
             #[cfg(feature = "rocm")]
-            let use_decode_wmma_fold = (1..=5).contains(&rows)
+            let use_decode_wmma_fold = device.has_wmma()
+                && (1..=5).contains(&rows)
                 && self.ar.max_split >= 8
                 && pool.mode == super::cache::pager::wht::Mode::Kv4
                 && sparse.is_none_or(|a| (a.use_centroids & 1) == 0);
@@ -1931,13 +1934,32 @@ impl<'a> Step<'a> {
         site: controller::Site,
     ) -> Result<()> {
         #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
-        if self.ms_rows.is_some() && self.device.has_imsa() {
+        if self.ms_rows.is_some()
+            && self.device.imsa_adapter().is_some_and(|ad| {
+                let visit = self.ms_visit.expect("multistream visit");
+                jobs.iter().any(|job| {
+                    let c = (job.ctr - 8) as u8;
+                    ad.spec
+                        .lora(visit, super::multistream::adapter::LoraSite::Ctrl(c, 0))
+                        .is_some()
+                        || ad
+                            .spec
+                            .lora(visit, super::multistream::adapter::LoraSite::Ctrl(c, 1))
+                            .is_some()
+                        || ad
+                            .spec
+                            .lora(visit, super::multistream::adapter::LoraSite::Ctrl(c, 2))
+                            .is_some()
+                })
+            })
+        {
             return self.ms_controllers(jobs, first, tokens);
         }
         // For prefill (T >= 16), project all gain/forget matrices through MvQ8Wmma in one
         // batched tensor-core launch into dead arena scratch, then run one register-only
         // post+RMSNorm pass instead of reading controller weights once per token.
-        if self.prefill.is_fast()
+        if self.device.has_wmma()
+            && self.prefill.is_fast()
             && !self.generation
             && tokens >= 16
             && self.ms_strict_width.is_none()
@@ -2301,7 +2323,10 @@ impl<'a> Step<'a> {
 
     fn mv_q8_projection(&mut self, segs: &[Seg], tokens: usize) -> Result<()> {
         let (arenas, stride) = self.act_rows(tokens);
-        let covered = if self.ms_strict_width.is_none() && stride.is_multiple_of(4) {
+        let covered = if self.device.has_wmma()
+            && self.ms_strict_width.is_none()
+            && stride.is_multiple_of(4)
+        {
             tokens / 16 * 16
         } else {
             0
@@ -2697,7 +2722,8 @@ impl<'a> Step<'a> {
         let width = {
             let swa = self.model.layers[visit.layer].swa;
             let cap = self.cache.slot(visit.slot).2 as usize;
-            let tensor_wide = !self.is_verify_live()
+            let tensor_wide = self.device.has_wmma()
+                && !self.is_verify_live()
                 && (swa || self.pager.is_none())
                 && positions.len() >= TENSOR_QUERY_TILE
                 && if swa {
@@ -2914,7 +2940,7 @@ impl<'a> Step<'a> {
             } else {
                 positions.end <= cap
             };
-        let tensor = grouped && tokens >= TENSOR_QUERY_TILE && (!swa || cap == EXT);
+        let tensor = self.device.has_wmma() && grouped && tokens >= TENSOR_QUERY_TILE && (!swa || cap == EXT);
         if grouped {
             self.grouped_attention(
                 positions.clone(),
@@ -3607,6 +3633,25 @@ impl<'a> Step<'a> {
     fn post_expert_rows(&mut self, args: &MoeBatchArgs) -> Result<()> {
         #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
         if let Some(rows) = self.ms_rows {
+            if rows.len() <= 255 && rows.iter().all(|r| r.channel < multistream::MS_BATCH_CH) {
+                let post_args = self.ms_build_post_chunk_args(
+                    rows,
+                    args.moe.out_off,
+                    args.moe.res_off,
+                    args.moe.cs_off,
+                    args.moe.convw_off,
+                    args.sum_off,
+                );
+                let arenas = self.act_rows(rows.len()).0;
+                return self.go_in(
+                    KernelId::MsMoePostChunk,
+                    &post_args,
+                    (E / 128, multistream::MS_BATCH_CH, 1),
+                    128,
+                    arenas,
+                    0,
+                );
+            }
             for (i, row) in rows.iter().enumerate() {
                 self.arena_index = rows.len() - i - 1;
                 let mut local = *args;

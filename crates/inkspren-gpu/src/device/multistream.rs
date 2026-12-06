@@ -4,6 +4,7 @@ use super::*;
 pub(crate) struct AdapterKernels {
     pub(crate) payload: Buffer<u8>,
     pub(crate) embed: Function,
+    pub(crate) embed_iq4_xs: Function,
     pub(crate) lora_a: Function,
     pub(crate) lora_b: Function,
     pub(crate) output: Function,
@@ -85,6 +86,7 @@ impl AdapterKernels {
         Ok(Self {
             payload: stream.clone_htod(payload)?,
             embed: module.load_function("k_ms_embed")?,
+            embed_iq4_xs: module.load_function("k_ms_embed_iq4_xs")?,
             lora_a: module.load_function("k_ms_lora_a")?,
             lora_b: module.load_function("k_ms_lora_b")?,
             output: module.load_function("k_ms_out_prep")?,
@@ -95,9 +97,13 @@ impl AdapterKernels {
 
 impl Device {
     pub(crate) fn ms_hidden(&self, start: usize) -> Result<Vec<f32>> {
-        let mut result = vec![0.0; E];
+        self.ms_read_act(start, E)
+    }
+
+    pub(crate) fn ms_read_act(&self, start: usize, len: usize) -> Result<Vec<f32>> {
+        let mut result = vec![0.0; len];
         self.stream
-            .memcpy_dtoh(&self.act.slice(start..start + E), &mut result)?;
+            .memcpy_dtoh(&self.act.slice(start..start + len), &mut result)?;
         self.stream.synchronize()?;
         Ok(result)
     }

@@ -15,6 +15,7 @@
 // "simdgroup" = 32 lanes (wave32, -mno-wavefrontsize64): sg = threadIdx.x / 32, lane = % 32.
 
 #include "decode_common.h"
+#include "dense_dequant.h"
 
 constexpr int MS_TG = 256;                // threads per block for every kernel below
 constexpr int MS_WAVES = MS_TG / 32;      // simdgroups per block (tg_sum width)
@@ -104,6 +105,37 @@ extern "C" __global__ void k_ms_embed(const uchar *W, const uchar *PB, float *A,
     }
 }
 
+extern "C" __global__ void k_ms_embed_iq4_xs(const uchar *W, const uchar *PB, float *A,
+                                             const uchar *ad, MsEmbed a) {
+    __shared__ float sh[32];
+    const uint tid = threadIdx.x, sg = tid / 32, lane = tid % 32;
+    const ulong off = ((ulong) a.emb_hi << 32 | a.emb_lo) + (ulong) a.token * a.row_bytes;
+    const auto *row = reinterpret_cast<const ink_quant::block_iq4_xs *>(W + off);
+    const float *delta = a.delta_off != MS_ABSENT ? (const float *) (ad + a.delta_off) : nullptr;
+
+    float v[9];
+    float ss = 0.0f;
+    for (int k = 0; k < 9; k++) {
+        const auto *block = reinterpret_cast<const uint8_t *>(row + k);
+        const float scale = ink_quant::iq4_xs_scale(block, tid / 32, __half2float(row[k].d));
+        float x = scale * ink_quant::iq4_xs_level(block, tid);
+        if (delta != nullptr) x += delta[tid + k * 256];
+        v[k] = x;
+        ss += x * x;
+    }
+    const float r = rsqrtf(tg_sum(ss, sh, sg, lane, MS_WAVES) / E + a.eps);
+    const float *w = (const float *) (PB + a.norm_off);
+    const float *ce = a.ch_emb_off != MS_ABSENT
+        ? (const float *) (ad + a.ch_emb_off) + (ulong) a.channel * E
+        : nullptr;
+    for (int k = 0; k < 9; k++) {
+        const int i = tid + k * 256;
+        float o = v[k] * r * w[i];
+        if (ce != nullptr) o += ce[i];
+        A[a.out_off + i] = o;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pass-specific LoRA add, y += B @ (scale * (A @ x)). One block per rank row for the A half,
 // 256 threads. The scale is applied to the rank-wide scratch here, exactly as the pinned
@@ -160,14 +192,22 @@ extern "C" __global__ void k_ms_ctrl_gf(const uchar *PB, float *A, const uchar *
     __syncthreads();
     if (o >= E) return;
 
-    const ushort *gw = (const ushort *) (PB + a.gain_w) + (ulong) o * 64;
-    const ushort *fw = (const ushort *) (PB + a.forget_w) + (ulong) o * 64;
-    float gn = 0.0f, fg = 0.0f;
-    for (int k = 0; k < 64; k++) {
-        const float gk = g[k];
-        gn += bf16f(gw[k]) * gk;
-        fg += bf16f(fw[k]) * gk;
-    }
+    auto q8_dot64 = [&](uint off) -> float {
+        const uchar *base = PB + off + (ulong) o * 68u;
+        float acc = 0.0f;
+        for (int b = 0; b < 2; b++) {
+            const auto *blk = reinterpret_cast<const ink_quant::block_q8_0 *>(base + b * 34);
+            const float d = __half2float(blk->d);
+            float sub = 0.0f;
+            for (int k = 0; k < 32; k++) {
+                sub += float(blk->qs[k]) * g[b * 32 + k];
+            }
+            acc += sub * d;
+        }
+        return acc;
+    };
+    float gn = q8_dot64(a.gain_w);
+    float fg = q8_dot64(a.forget_w);
     if (a.rank > 0) {
         const half *gb = (const half *) (ad + a.gain_b_off) + (ulong) o * a.rank;
         const half *fb = (const half *) (ad + a.forget_b_off) + (ulong) o * a.rank;
