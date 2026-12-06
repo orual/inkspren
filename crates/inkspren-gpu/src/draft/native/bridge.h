@@ -19,7 +19,8 @@ typedef struct {
     const char *shortlist_path; /* DSpark only. */
     void *stream;
     const uint8_t *embedding; /* Host mapped Q4_K rows, 1296 bytes per row. */
-    const uint8_t *head;      /* Resident device Q5_K rows, 1584 bytes per row. */
+    const uint8_t *head;      /* Resident device Q5_K or Q6_K rows. */
+    uint32_t head_ty;         /* GGUF type id for head (13=Q5_K, 14=Q6_K). */
     const float *norm;        /* Host F32 token RMSNorm, 2304 values. */
 } InkDraftConfig;
 

@@ -949,7 +949,17 @@ impl Pool {
             let charge = overhead + self.allocation();
             let mut resident = None;
             if !migrating {
-                let free = device.pager_headroom(charge, self.headroom_reserve())?.available();
+                // Keep optional resident pages from eating the compositor + cold-cache + next-32k
+                // KExact slack that `try_wide_prefill` / `wht_wide_under_pressure` rely on.
+                const WIDE_PAGE_RESERVE: usize = (256 + 192) * 1024 * 1024;
+                let reserve = if device.has_wide_prefill() {
+                    self.cold.staging_pending_bytes()
+                        + self.cold.cache_reserve_bytes()
+                        + WIDE_PAGE_RESERVE
+                } else {
+                    self.headroom_reserve()
+                };
+                let free = device.pager_headroom(charge, reserve)?.available();
                 let (_, len) = self.page_growth(slot, end)?;
                 if self.payload_room(free.saturating_sub(len * size_of::<u64>())) > 0 {
                     resident = DevicePage::allocate_words(&device.stream, self.mode.page_bytes() / size_of::<u16>())?;

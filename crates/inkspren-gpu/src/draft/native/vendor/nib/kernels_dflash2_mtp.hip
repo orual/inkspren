@@ -668,6 +668,87 @@ void launch_dflash2_lm_head_q5k(const uint8_t * packed_head, int vocab,
     df2_q5k_lm_head_m7_kernel<<<grid, 256, 0, stream>>>(packed_head, vocab, x_f32, logits);
 }
 
+static constexpr int DF2_Q6K_BLK_BYTES = 210;
+static constexpr int DF2_Q6K_NB        = DF2_H >> 8;               // 9
+static constexpr int DF2_Q6K_ROW_BYTES = DF2_Q6K_NB * DF2_Q6K_BLK_BYTES; // 1890
+
+static __global__ __launch_bounds__(256) void df2_q6k_lm_head_m7_kernel(
+        const uint8_t * __restrict__ packed_head, int vocab,
+        const float * __restrict__ x_f32, float * __restrict__ logits) {
+    constexpr int NW  = 8;
+    constexpr int RPW = 2;
+    __shared__ float s_x[DF2_GAMMA][256]; // 7 * 256 * 4 = 7168 B
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sub  = lane >> 4;
+    const int row0 = blockIdx.x * (NW * RPW) + warp * RPW;
+
+    float acc[RPW][DF2_GAMMA];
+    #pragma unroll
+    for (int rr = 0; rr < RPW; ++rr)
+        #pragma unroll
+        for (int r = 0; r < DF2_GAMMA; ++r) acc[rr][r] = 0.0f;
+
+    for (int ib = 0; ib < DF2_Q6K_NB; ++ib) {
+        const int k0 = ib << 8;
+        #pragma unroll
+        for (int r = 0; r < DF2_GAMMA; ++r) {
+            s_x[r][tid] = x_f32[(size_t)r * DF2_H + k0 + tid];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int row = row0 + rr;
+            if (row < vocab) {
+                const uint8_t * blk = packed_head + (size_t)row * DF2_Q6K_ROW_BYTES + (size_t)ib * DF2_Q6K_BLK_BYTES;
+                const int8_t * sc = reinterpret_cast<const int8_t *>(blk + 192);
+                uint16_t d_bits;
+                __builtin_memcpy(&d_bits, blk + 208, 2);
+                const float d = __half2float(__ushort_as_half(d_bits));
+                #pragma unroll
+                for (int ip = 0; ip < 2; ++ip) {
+                    const uint8_t q1 = blk[64 * ip + lane];
+                    const uint8_t q2 = blk[64 * ip + 32 + lane];
+                    const uint8_t qh = blk[128 + 32 * ip + lane];
+                    const float w0 = d * (float)sc[8 * ip + 0 + sub] * (float)((int)((q1 & 0xFu) | ((qh & 0x03u) << 4)) - 32);
+                    const float w1 = d * (float)sc[8 * ip + 2 + sub] * (float)((int)((q2 & 0xFu) | ((qh & 0x0Cu) << 2)) - 32);
+                    const float w2 = d * (float)sc[8 * ip + 4 + sub] * (float)((int)((q1 >> 4)   | ((qh & 0x30u) << 0)) - 32);
+                    const float w3 = d * (float)sc[8 * ip + 6 + sub] * (float)((int)((q2 >> 4)   | ((qh & 0xC0u) >> 2)) - 32);
+                    #pragma unroll
+                    for (int r = 0; r < DF2_GAMMA; ++r) {
+                        const float * xr = &s_x[r][128 * ip + lane];
+                        acc[rr][r] = fmaf(w0, xr[0], fmaf(w1, xr[32], fmaf(w2, xr[64], fmaf(w3, xr[96], acc[rr][r]))));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+        const int row = row0 + rr;
+        if (row < vocab) {
+            #pragma unroll
+            for (int r = 0; r < DF2_GAMMA; ++r) {
+                const float v = df2_warp_sum(acc[rr][r]);
+                if (lane == 0) logits[(size_t)r * vocab + row] = v;
+            }
+        }
+    }
+}
+
+void launch_dflash2_lm_head_q6k(const uint8_t * packed_head, int vocab,
+                                const float * x_f32, float * logits,
+                                hipStream_t stream) {
+    if (vocab <= 0) return;
+    const int grid = (vocab + 15) / 16;
+    df2_q6k_lm_head_m7_kernel<<<grid, 256, 0, stream>>>(packed_head, vocab, x_f32, logits);
+}
+
 // Dynamic 2-tap grouped depthwise convolution (side 0 = input).
 // Each thread handles 8 channels inside ONE group g = threadIdx.x >> 1 (group_size=16).
 static __global__ __launch_bounds__(DF2_ROW_TH) void df2_conv_in_kernel(

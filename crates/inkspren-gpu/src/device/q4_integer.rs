@@ -2,7 +2,7 @@ use std::{ffi::OsStr, sync::Arc};
 
 use super::super::{
     abi::{HotArgs, MoeBatchArgs},
-    model::{E, FF, TOPK},
+    model::{E, FF, NEXP, TOPK},
     prefill::PrefillPolicy,
     Result,
 };
@@ -17,9 +17,10 @@ pub(super) fn q4_integer_enabled(
 }
 
 pub(super) const fn q4_integer_words(width: usize) -> usize {
-    // Two counters, two assignment lists, <=width three-word matrix tiles, and
-    // E/32 packed activation groups with scale and signed sum per token.
-    2 + width * (2 * TOPK + 3 + E / 32 * 10)
+    // Two counters, two assignment lists, <= width + NEXP three-word matrix tiles,
+    // TOPK * FF/32 packed activation groups per token, and TOPK * E FP16 down output planes.
+    let q_groups = TOPK * (FF / 32);
+    2 + NEXP * 3 + width * (2 * TOPK + 3 + q_groups * 10 + TOPK * (E / 2))
 }
 
 pub(super) struct Q4Integer {
@@ -27,6 +28,9 @@ pub(super) struct Q4Integer {
     pack: Function,
     sparse: Function,
     matrix: Function,
+    down_q3k_quant: Function,
+    down_q3k: Function,
+    down_q3k_sum: Function,
     #[cfg(feature = "cuda")]
     down: [Function; 3],
     narrow: Option<Buffer<u32>>,
@@ -49,6 +53,9 @@ impl Q4Integer {
             pack: module.load_function("k_q4_route_quantize")?,
             sparse: sparse.clone(),
             matrix: module.load_function("k_q4_route_matrix")?,
+            down_q3k_quant: module.load_function("k_q3k_route_down_quantize")?,
+            down_q3k: module.load_function("k_q3k_route_down")?,
+            down_q3k_sum: module.load_function("k_q3k_down_sum")?,
             #[cfg(feature = "cuda")]
             down: [
                 module.load_function("k_q4_route_down_quantize")?,
@@ -82,6 +89,7 @@ impl Q4Integer {
         weights: &Buffer<u8>,
         act: &mut Buffer<f32>,
         args: HotArgs<MoeBatchArgs>,
+        ff: usize,
         wide: Option<&mut Buffer<u32>>,
     ) -> Result<()> {
         let batch = args.moe;
@@ -94,6 +102,7 @@ impl Q4Integer {
             block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
+        let is_q3k = batch.moe.gu_row_bytes as usize == (E / 256) * 110;
         // The unchanged staging path has already queued canonical slots on this stream.
         unsafe {
             stream
@@ -108,20 +117,66 @@ impl Q4Integer {
                 .arg(&batch)
                 .arg(&mut *scratch)
                 .launch(config((E / 32).div_ceil(16) as u32, count as u32, 128))?;
-            stream
-                .launch_builder(&self.sparse)
-                .arg(weights)
-                .arg(&mut *act)
-                .arg(&args)
-                .arg(&mut *scratch)
-                .launch(config((FF / 4) as u32, (count * TOPK).min(32) as u32, 128))?;
+            if !is_q3k {
+                stream
+                    .launch_builder(&self.sparse)
+                    .arg(weights)
+                    .arg(&mut *act)
+                    .arg(&args)
+                    .arg(&mut *scratch)
+                    .launch(config((ff / 4) as u32, (count * TOPK).min(32) as u32, 128))?;
+            }
             stream
                 .launch_builder(&self.matrix)
                 .arg(weights)
                 .arg(act)
                 .arg(&args)
                 .arg(scratch)
-                .launch(config((FF / 64) as u32, count.min(128) as u32, 128))?;
+                .launch(config((ff / 64) as u32, count.min(256) as u32, 128))?;
+        }
+        Ok(())
+    }
+
+    /// Wave32 INT8 WMMA grouped Q3_K down projection over the plan `submit` left in scratch.
+    pub(super) fn submit_down_q3k(
+        &mut self,
+        stream: &Arc<Stream>,
+        weights: &Buffer<u8>,
+        act: &mut Buffer<f32>,
+        args: HotArgs<MoeBatchArgs>,
+        wide: Option<&mut Buffer<u32>>,
+    ) -> Result<()> {
+        let batch = args.moe;
+        let count = batch.token_count as usize;
+        let scratch = Self::scratch(&mut self.narrow, self.narrow_width, stream, wide)?;
+        assert!(q4_integer_words(count) <= scratch.len());
+        assert!(batch.arena_base as usize + batch.arena_stride as usize <= act.len());
+        let config = |x, y| LaunchConfig {
+            grid_dim: (x, y, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let total_groups = TOPK * (batch.moe.dn_row_bytes as usize / 110) * 8;
+        unsafe {
+            stream
+                .launch_builder(&self.down_q3k_quant)
+                .arg(&mut *act)
+                .arg(&batch)
+                .arg(&mut *scratch)
+                .launch(config(total_groups.div_ceil(16) as u32, count as u32))?;
+            stream
+                .launch_builder(&self.down_q3k)
+                .arg(weights)
+                .arg(&mut *act)
+                .arg(&args)
+                .arg(&mut *scratch)
+                .launch(config((E / 64) as u32, (count + NEXP).min(256) as u32))?;
+            stream
+                .launch_builder(&self.down_q3k_sum)
+                .arg(act)
+                .arg(&batch)
+                .arg(scratch)
+                .launch(config((E / 128) as u32, count as u32))?;
         }
         Ok(())
     }

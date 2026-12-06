@@ -30,6 +30,23 @@ impl RuntimeModel {
         self.output.ty == T_IQ4_XS
     }
 
+    pub fn uses_q4_k_experts(&self) -> bool {
+        self.ff == FF
+            && self.layers.first().is_some_and(|l| {
+                l.experts
+                    .q4()
+                    .is_some_and(|e| e.gu.ty == T_Q4_K && matches!(e.dn.ty, T_Q8_0 | T_Q5_0))
+            })
+    }
+
+    pub fn uses_q3_k_experts(&self) -> bool {
+        self.layers.first().is_some_and(|l| {
+            l.experts
+                .q4()
+                .is_some_and(|e| e.gu.ty == T_Q3_K && e.dn.ty == T_Q3_K)
+        })
+    }
+
     pub(crate) fn load_runtime(path: &str) -> Result<Self, Er> {
         let g = Gguf::open(path)?;
         let embedding = tensor(&g, "token_embd.weight")?.ty;
@@ -166,12 +183,13 @@ impl BindFormat for RuntimeFormat {
         pb: &mut Pb,
         g: &Gguf,
         layer: usize,
+        ff: usize,
     ) -> Result<RuntimeExperts, Er> {
         match self {
             #[cfg(feature = "q4")]
-            Self::Q4 => Q4.experts(set, pb, g, layer).map(RuntimeExperts::Q4),
+            Self::Q4 => Q4.experts(set, pb, g, layer, ff).map(RuntimeExperts::Q4),
             #[cfg(feature = "iq3")]
-            Self::Iq3 => Iq3.experts(set, pb, g, layer).map(RuntimeExperts::Iq3),
+            Self::Iq3 => Iq3.experts(set, pb, g, layer, ff).map(RuntimeExperts::Iq3),
             #[cfg(feature = "iq3")]
             Self::MixedIq => iq3::mixed_experts(set, pb, g, layer).map(RuntimeExperts::Iq3),
         }

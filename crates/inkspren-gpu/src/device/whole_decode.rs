@@ -96,8 +96,17 @@ impl Device {
             && self.wide.is_none()
             && !self.policy_armed()
             && !self.implants.has_persona()
-            && matches!(&self.weights,
-                WeightStorage::Iq3 { backend, spill: None, .. } if backend.mode().uses_native(true, 1))
+            && match &self.weights {
+                WeightStorage::Iq3 { backend, spill: None, .. } => {
+                    backend.mode().uses_native(true, 1)
+                }
+                WeightStorage::Q4(cache) => cache
+                    .resident
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| i == crate::model::EMBED_SET || s.is_some()),
+                _ => false,
+            }
     }
 
     /// The eager verifier also supports cold banks: routing, uploads and the
@@ -105,9 +114,17 @@ impl Device {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(crate) fn can_verify_native(&self) -> bool {
         self.wide.is_none()
-            && matches!(&self.weights, WeightStorage::Iq3 { backend, sets, .. }
-                if matches!(backend.as_ref(), super::Iq3Backend::Native(_))
-                    && sets[crate::model::OUTPUT_SET].is_some())
+            && match &self.weights {
+                WeightStorage::Iq3 { backend, sets, .. } => {
+                    matches!(backend.as_ref(), super::Iq3Backend::Native(_))
+                        && sets[crate::model::OUTPUT_SET].is_some()
+                }
+                WeightStorage::Q4(cache) => cache
+                    .resident
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| i == crate::model::EMBED_SET || s.is_some()),
+            }
     }
 
     pub(crate) fn upload_whole_decode(

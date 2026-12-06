@@ -872,24 +872,24 @@ impl Device {
         ));
         #[cfg(not(feature = "iq3"))]
         let mix_b1 = None;
-        #[cfg(any(feature = "iq3", all(feature = "cuda", feature = "q4")))]
+        #[cfg(any(feature = "iq3", feature = "q4"))]
         let packed_dense = {
             #[cfg(feature = "iq3")]
             let iq3_dense = model.uses_packed_iq()
                 && iq3_mode.packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref());
             #[cfg(not(feature = "iq3"))]
             let iq3_dense = false;
-            // CUDA also runs Q4 models' Q4_K/Q6_K prefill projections through the FP16 tiles.
-            #[cfg(all(feature = "cuda", feature = "q4"))]
+            // Q4/Q3_K models run Q4_K/Q6_K prefill projections through FP16 WMMA tiles on both CUDA and ROCm.
+            #[cfg(feature = "q4")]
             let q4_dense = !model.uses_packed_iq() && prefill.is_fast();
-            #[cfg(not(all(feature = "cuda", feature = "q4")))]
+            #[cfg(not(feature = "q4"))]
             let q4_dense = false;
             (iq3_dense || q4_dense).then_some((
                 include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.module")).as_slice(),
                 [KernelId::MvQkWmma].as_slice(),
             ))
         };
-        #[cfg(not(any(feature = "iq3", all(feature = "cuda", feature = "q4"))))]
+        #[cfg(not(any(feature = "iq3", feature = "q4")))]
         let packed_dense = None;
         for &(bytes, names) in MODULES
             .iter()
@@ -947,7 +947,7 @@ impl Device {
         }
         #[cfg(feature = "q4")]
         let q4_integer = q4_integer_enabled(
-            model.uses_packed_iq(),
+            model.uses_packed_iq() || !(model.uses_q4_k_experts() || model.uses_q3_k_experts()),
             prefill,
             std::env::var_os("INK_Q4_INTEGER_GU").as_deref(),
         )
@@ -955,7 +955,7 @@ impl Device {
         .transpose()?;
         #[cfg(all(feature = "cuda", feature = "q4"))]
         let q8_experts = q4_integer_enabled(
-            model.uses_packed_iq(),
+            model.uses_packed_iq() || !model.uses_q4_k_experts(),
             prefill,
             std::env::var_os("INK_Q4_INTEGER_GU").as_deref(),
         );
@@ -1499,6 +1499,7 @@ impl Device {
         &mut self,
         layer: usize,
         batch: super::abi::MoeBatchArgs,
+        ff: usize,
         hot: Option<[u32; 8]>,
     ) -> Result<bool> {
         let Some(gu) = self.q4_integer.as_mut().filter(|_| batch.token_count >= 8) else {
@@ -1515,8 +1516,30 @@ impl Device {
             hot: hot.unwrap_or_default(),
             moe: batch,
         };
-        gu.submit(&self.stream, self.weights.get(layer), act, args, scratch)?;
+        gu.submit(&self.stream, self.weights.get(layer), act, args, ff, scratch)?;
         Ok(true)
+    }
+
+    #[cfg(feature = "q4")]
+    pub(super) fn q4_integer_down_q3k(
+        &mut self,
+        layer: usize,
+        batch: super::abi::MoeBatchArgs,
+        hot: Option<[u32; 8]>,
+    ) -> Result<()> {
+        let gu = self.q4_integer.as_mut().expect("q4_integer_gu ran this batch");
+        let (act, scratch) = match &mut self.wide {
+            Some(wide) => (
+                wide.act.buffer_mut(),
+                wide.q4_scratch.as_mut().map(DedicatedBuffer::buffer_mut),
+            ),
+            None => (&mut self.act, None),
+        };
+        let args = super::abi::HotArgs {
+            hot: hot.unwrap_or_default(),
+            moe: batch,
+        };
+        gu.submit_down_q3k(&self.stream, self.weights.get(layer), act, args, scratch)
     }
 
     /// Runs the down projection over the plan the last `q4_integer_gu` left; only valid right
@@ -1548,9 +1571,20 @@ impl Device {
         &mut self,
         _layer: usize,
         _batch: super::abi::MoeBatchArgs,
+        _ff: usize,
         _hot: Option<[u32; 8]>,
     ) -> Result<bool> {
         Ok(false)
+    }
+
+    #[cfg(not(feature = "q4"))]
+    pub(super) fn q4_integer_down_q3k(
+        &mut self,
+        _layer: usize,
+        _batch: super::abi::MoeBatchArgs,
+        _hot: Option<[u32; 8]>,
+    ) -> Result<()> {
+        unreachable!("q4_integer_gu returned false")
     }
 
     pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {
@@ -2500,12 +2534,11 @@ impl Device {
     // lifetime by keeping the weights resident.
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn resident_draft_head(&self, w: super::model::QW) -> Result<*const u8> {
-        let WeightStorage::Iq3 { sets, .. } = &self.weights else {
-            return Err(crate::DraftError::HeadNotResident.into());
-        };
-        let head = sets[super::model::OUTPUT_SET]
-            .as_ref()
-            .ok_or(crate::DraftError::HeadNotResident)?;
+        let head = match &self.weights {
+            WeightStorage::Iq3 { sets, .. } => sets[super::model::OUTPUT_SET].as_ref(),
+            WeightStorage::Q4(cache) => cache.resident[super::model::OUTPUT_SET].as_ref(),
+        }
+        .ok_or(crate::DraftError::HeadNotResident)?;
         let start = w.off as usize;
         assert!(start + w.rows as usize * w.row_bytes as usize <= head.len());
         let (ptr, _guard) = head.device_ptr(&self.stream);

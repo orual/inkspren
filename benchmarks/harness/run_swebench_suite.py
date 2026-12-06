@@ -144,11 +144,13 @@ def main() -> int:
     ap.add_argument("--filter", default="", help="Optional regex filter on instance_id (passed to mini-extra swebench --filter)")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--arm", default="kv8_default")
+    ap.add_argument("--model", default="iq3", help="Model alias or GGUF path passed to inkspren serve (default: iq3)")
     ap.add_argument("--albedo-model", default="", help="Optional albedo proxy model ID (e.g. codex/gpt-6-luna); skips local inkspren serve")
     ap.add_argument("--workers", type=int, default=1, help="mini-extra worker count (keep 1 for local GPU; e.g. 4 for --albedo-model)")
     ap.add_argument("--step-limit", type=int, default=250, help="Agent step limit (0 = unlimited; default 250 matches upstream swebench.yaml)")
     ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")
     ap.add_argument("--cartridge-warm-tail", type=int, default=0, help="Trailing tokens of each spliced span to prefill normally for SWA/conv warmup")
+    ap.add_argument("--patch", action="append", default=[], help="Runtime patch/implant passed to inkspren serve (repeatable, e.g. think-compress:5.0)")
     ap.add_argument("--extra-config", action="append", default=[], help="Additional mini-swe-agent -c config file(s)")
     ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "inkspren"))
     ap.add_argument("--log-tokens", action="store_true")
@@ -181,7 +183,7 @@ def main() -> int:
             args.binary,
             "serve",
             "--model",
-            "iq3",
+            args.model,
             "--port",
             str(port),
             "--effort",
@@ -195,6 +197,8 @@ def main() -> int:
             ink_cmd.extend(["--cartridge-dir", cdir])
         if args.cartridge_warm_tail > 0:
             ink_cmd.extend(["--cartridge-warm-tail", str(args.cartridge_warm_tail)])
+        for patch in args.patch:
+            ink_cmd.extend(["--patch", patch])
 
     subset_arg = "verified"
     split_arg = "test"

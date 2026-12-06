@@ -798,7 +798,11 @@ void DFlash2Drafter::run_draft_body(const DFlash2DraftParams * dp, int anchor, i
     // 4. Full-vocabulary raw logits [7, VOCAB_UNPADDED] directly over resident Q5_K head
     //    (or SoA Q8_0 fdot2 fallback when running against an unpacked Q8_0 target head).
     if (w_->lm_head.packed != nullptr) {
-        launch_dflash2_lm_head_q5k(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+        if (w_->lm_head.packed_ty == 14u) {
+            launch_dflash2_lm_head_q6k(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+        } else {
+            launch_dflash2_lm_head_q5k(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+        }
     } else {
         SoaQ8Matrix head = w_->lm_head;
         head.rows = vocab_;

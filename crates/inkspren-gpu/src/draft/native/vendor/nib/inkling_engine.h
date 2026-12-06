@@ -115,7 +115,8 @@ struct SoaQ8Matrix {
     __half * d    = nullptr; // [rows, K/32] row-major
     int      rows = 0;
     int      K    = 0;
-    const uint8_t * packed = nullptr; // DSpark only: packed target source
+    const uint8_t * packed = nullptr; // DSpark/DFlash2: packed target source
+    uint32_t packed_ty = 0;           // GGUF type id (13=Q5_K, 14=Q6_K)
     const int32_t * row_ids = nullptr;
 };
 

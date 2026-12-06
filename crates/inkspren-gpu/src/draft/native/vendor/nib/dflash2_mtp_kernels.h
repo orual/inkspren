@@ -112,8 +112,11 @@ int64_t dflash2_attention_ws_floats();
 void launch_dflash2_silu_mul(const float * gu, int rows, int inter, uint16_t * out,
                              hipStream_t stream);
 
-// Direct Q5_K 7-row full-vocab lm_head GEMV over the target's resident packed head.
+// Direct Q5_K / Q6_K 7-row full-vocab lm_head GEMV over the target's resident packed head.
 void launch_dflash2_lm_head_q5k(const uint8_t * packed_head, int vocab,
+                                const float * x_f32, float * logits,
+                                hipStream_t stream);
+void launch_dflash2_lm_head_q6k(const uint8_t * packed_head, int vocab,
                                 const float * x_f32, float * logits,
                                 hipStream_t stream);
 

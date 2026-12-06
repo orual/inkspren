@@ -66,6 +66,7 @@ struct InkDraft {
         weights.tok_embd.K = weights.lm_head.K = N_EMBD;
         weights.tok_embd.packed = packed_row;
         weights.lm_head.packed = config.head;
+        weights.lm_head.packed_ty = config.head_ty;
         if (config.kind == INK_DRAFT_DSPARK) {
             auto &d = producer.emplace<DSparkDrafter>();
             if (!d.init(config.weights_path, config.shortlist_path, weights,

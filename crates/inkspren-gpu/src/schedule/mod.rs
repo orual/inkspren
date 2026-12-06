@@ -3319,7 +3319,7 @@ impl<'a> Step<'a> {
             self.generation,
         )? {
             let args = super::abi::HotArgs { hot, moe: *moe };
-            self.go(KernelId::MoeGuHot, &args, (FF / 4, TOPK, 1), 128)?;
+            self.go(KernelId::MoeGuHot, &args, (self.model.ff / 4, TOPK, 1), 128)?;
             if q4_sensor {
                 self.device.run_q4_moe_sensors_decode(
                     self.weight,
@@ -3358,7 +3358,7 @@ impl<'a> Step<'a> {
             let args = super::abi::MoeQ8Args { moe: *moe, q8_off };
             return self.go(KernelId::MoeGuQ8, &args, (FF / 8, TOPK, 1), 128);
         }
-        self.go(KernelId::MoeGu, moe, (FF / 4, TOPK, 1), 128)
+        self.go(KernelId::MoeGu, moe, (self.model.ff / 4, TOPK, 1), 128)
     }
 
     fn expert_down(&mut self, moe: &MoeArgs) -> Result<()> {
@@ -3398,7 +3398,11 @@ impl<'a> Step<'a> {
                 self.device
                     .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?;
             let integer = self.ms_strict_width.is_none()
-                && self.device.q4_integer_gu(self.weight, args, hot)?;
+                && self.device.q4_integer_gu(self.weight, args, self.model.ff, hot)?;
+            if integer && self.model.uses_q3_k_experts() {
+                self.device.q4_integer_down_q3k(self.weight, args, hot)?;
+                return self.post_expert_rows(&args);
+            }
             #[cfg(all(feature = "cuda", feature = "q4"))]
             if integer && self.ar.max_split as usize * NH * (HD + 2) >= crate::device::Q4_DOWN_WORDS {
                 self.device.q4_integer_down(self.weight, args, hot)?;
@@ -3410,7 +3414,7 @@ impl<'a> Step<'a> {
                     self.go_in(
                         KernelId::MoeGuBatchHot,
                         &hot,
-                        (FF / 4, TOPK, count),
+                        (self.model.ff / 4, TOPK, count),
                         128,
                         arenas.clone(),
                         0,
@@ -3430,7 +3434,7 @@ impl<'a> Step<'a> {
                 self.go_in(
                     KernelId::MoeGuBatch,
                     &args,
-                    (FF / 4, TOPK, count),
+                    (self.model.ff / 4, TOPK, count),
                     128,
                     arenas.clone(),
                     0,
@@ -3445,7 +3449,7 @@ impl<'a> Step<'a> {
             self.go_in(
                 KernelId::MoeGuBatch,
                 &args,
-                (FF / 4, TOPK, count),
+                (self.model.ff / 4, TOPK, count),
                 128,
                 arenas.clone(),
                 0,

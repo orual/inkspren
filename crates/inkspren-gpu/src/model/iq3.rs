@@ -238,6 +238,7 @@ impl BindFormat for Iq3 {
         pb: &mut Pb,
         g: &Gguf,
         layer: usize,
+        _ff: usize,
     ) -> Result<Iq3Experts, Er> {
         let prefix = format!("blk.{layer}.ffn_");
         let gu_weight = format!("{prefix}gate_up_exps.weight");

@@ -96,6 +96,97 @@ __device__ void dot_q4k(const uchar *const *w, int nb, const float *x, uint lane
     }
 }
 
+struct block_q3_K {
+    uchar hmask[32];
+    uchar qs[64];
+    uchar scales[12];
+    half d;
+};
+static_assert(sizeof(block_q3_K) == 110);
+
+struct block_q2_K {
+    uchar scales[16];
+    uchar qs[64];
+    half d;
+    half dmin;
+};
+static_assert(sizeof(block_q2_K) == 84);
+
+template <int NR>
+__device__ void dot_q3k(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
+    const uint sub = lane >> 4;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float *xb = x + ib * 256 + lane;
+        const float x0 = xb[0],   x1 = xb[32],  x2 = xb[64],  x3 = xb[96];
+        const float x4 = xb[128], x5 = xb[160], x6 = xb[192], x7 = xb[224];
+        #pragma unroll
+        for (int row = 0; row < NR; ++row) {
+            const uchar *raw = w[row] + (ulong) ib * 110u;
+            const uchar hm = raw[lane];
+            const uchar q0 = raw[32u + lane];
+            const uchar q1 = raw[64u + lane];
+            const uint32_t s0 = ink_routed_gu::le32(raw + 96u);
+            const uint32_t s1 = ink_routed_gu::le32(raw + 100u);
+            const uint32_t s2 = ink_routed_gu::le32(raw + 104u);
+            const uint32_t km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+            uint32_t aux[4];
+            aux[0] = (s0 & km2) | (((s2 >> 0u) & km1) << 4u);
+            aux[1] = (s1 & km2) | (((s2 >> 2u) & km1) << 4u);
+            aux[2] = ((s0 >> 4u) & km2) | (((s2 >> 4u) & km1) << 4u);
+            aux[3] = ((s1 >> 4u) & km2) | (((s2 >> 6u) & km1) << 4u);
+            const uchar *sc = reinterpret_cast<const uchar *>(aux);
+            const float d = __half2float(__ushort_as_half(ushort(ink_routed_gu::le16(raw + 108u))));
+            const float acc =
+                float(int(sc[0u + sub]) - 32) * float(int((q0 >> 0u) & 3u) - ((hm & 0x01u) ? 0 : 4)) * x0 +
+                float(int(sc[2u + sub]) - 32) * float(int((q0 >> 2u) & 3u) - ((hm & 0x02u) ? 0 : 4)) * x1 +
+                float(int(sc[4u + sub]) - 32) * float(int((q0 >> 4u) & 3u) - ((hm & 0x04u) ? 0 : 4)) * x2 +
+                float(int(sc[6u + sub]) - 32) * float(int((q0 >> 6u) & 3u) - ((hm & 0x08u) ? 0 : 4)) * x3 +
+                float(int(sc[8u + sub]) - 32) * float(int((q1 >> 0u) & 3u) - ((hm & 0x10u) ? 0 : 4)) * x4 +
+                float(int(sc[10u + sub]) - 32) * float(int((q1 >> 2u) & 3u) - ((hm & 0x20u) ? 0 : 4)) * x5 +
+                float(int(sc[12u + sub]) - 32) * float(int((q1 >> 4u) & 3u) - ((hm & 0x40u) ? 0 : 4)) * x6 +
+                float(int(sc[14u + sub]) - 32) * float(int((q1 >> 6u) & 3u) - ((hm & 0x80u) ? 0 : 4)) * x7;
+            sumf[row] = fmaf(d, acc, sumf[row]);
+        }
+    }
+}
+
+template <int NR>
+__device__ void dot_q2k(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
+    const uint sub = lane >> 4;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float *xb = x + ib * 256 + lane;
+        const float x0 = xb[0],   x1 = xb[32],  x2 = xb[64],  x3 = xb[96];
+        const float x4 = xb[128], x5 = xb[160], x6 = xb[192], x7 = xb[224];
+        #pragma unroll
+        for (int row = 0; row < NR; ++row) {
+            const block_q2_K *b = reinterpret_cast<const block_q2_K *>(w[row]) + ib;
+            const uchar q0 = b->qs[lane];
+            const uchar q1 = b->qs[32u + lane];
+            const uchar s0 = b->scales[0u + sub],  s1 = b->scales[2u + sub];
+            const uchar s2 = b->scales[4u + sub],  s3 = b->scales[6u + sub];
+            const uchar s4 = b->scales[8u + sub],  s5 = b->scales[10u + sub];
+            const uchar s6 = b->scales[12u + sub], s7 = b->scales[14u + sub];
+            const float d = __half2float(b->d);
+            const float dm = __half2float(b->dmin);
+            const float pos =
+                float(s0 & 15u) * float((q0 >> 0u) & 3u) * x0 +
+                float(s1 & 15u) * float((q0 >> 2u) & 3u) * x1 +
+                float(s2 & 15u) * float((q0 >> 4u) & 3u) * x2 +
+                float(s3 & 15u) * float((q0 >> 6u) & 3u) * x3 +
+                float(s4 & 15u) * float((q1 >> 0u) & 3u) * x4 +
+                float(s5 & 15u) * float((q1 >> 2u) & 3u) * x5 +
+                float(s6 & 15u) * float((q1 >> 4u) & 3u) * x6 +
+                float(s7 & 15u) * float((q1 >> 6u) & 3u) * x7;
+            const float neg =
+                float(s0 >> 4u) * x0 + float(s1 >> 4u) * x1 +
+                float(s2 >> 4u) * x2 + float(s3 >> 4u) * x3 +
+                float(s4 >> 4u) * x4 + float(s5 >> 4u) * x5 +
+                float(s6 >> 4u) * x6 + float(s7 >> 4u) * x7;
+            sumf[row] += d * pos - dm * neg;
+        }
+    }
+}
+
 template <int NR>
 __device__ void dot_q6k(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
     const int tid = lane / 2, ix = lane % 2, ip = tid / 8, il = tid % 8, l0 = 4 * il, is = 8 * ip + l0 / 16;
@@ -790,13 +881,16 @@ __device__ __forceinline__ void moe_gu(const MoeArgs &a, const uchar *W, float *
         return;
     }
     const uint i = blockIdx.x * GU_NSG + sg;
+    const uint ff = a.gu_expert_bytes / (2u * a.gu_row_bytes);
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     const uchar *expert = W + base;
     if constexpr (Direct) expert = hot->expert(expert, e, a.gu_expert_bytes, hot->gu_lo, hot->gu_hi);
     const uchar *wp[2] = { expert + (ulong) i * a.gu_row_bytes,
-                           expert + (ulong) (FF + i) * a.gu_row_bytes };
+                           expert + (ulong) (ff + i) * a.gu_row_bytes };
     float sumf[2] = {0.0f, 0.0f};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (a.gu_row_bytes == (E / 256) * 144u)      dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else if (a.gu_row_bytes == (E / 256) * 110u) dot_q3k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else if (a.gu_row_bytes == (E / 256) * 84u)  dot_q2k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         const float act = a.beta * tanhf(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanhf(up / a.lbeta) : up);
@@ -824,16 +918,36 @@ __device__ __forceinline__ void moe_down(const MoeArgs &a, const uchar *W, const
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_NR] = {0.0f, 0.0f};
-    for (int s = 0; s < 9; s++) {
-        const int f = lane + 32 * s, k = f / 36, b = f % 36;
-        const float4 *x4 = (const float4 *) (A + a.act_off + k * FF + b * 32);
-        float4 xv[8];
-        for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
-        if (e < 0) continue;
-        const uchar *expert = W + base + (ulong) e * a.dn_expert_bytes;
-        if constexpr (Direct) expert = hot->expert(expert, e, a.dn_expert_bytes, hot->dn_lo, hot->dn_hi);
-        down_rows<DN_NR>(expert, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    if (a.dn_type == 11u || a.dn_type == 10u) {
+        const int nb = int(a.dn_row_bytes / (a.dn_type == 11u ? 110u : 84u));
+        for (int k = 0; k < TOPK; ++k) {
+            const int e = (int) A[a.sel_off + k];
+            if (e < 0) continue;
+            const float weight = A[a.sel_off + TOPK + k];
+            const uchar *expert = W + base + (ulong) e * a.dn_expert_bytes;
+            if constexpr (Direct) expert = hot->expert(expert, e, a.dn_expert_bytes, hot->dn_lo, hot->dn_hi);
+            const uchar *wp[DN_NR] = {
+                expert + (ulong) (row0 + 0u) * a.dn_row_bytes,
+                expert + (ulong) (row0 + 1u) * a.dn_row_bytes
+            };
+            float sumf[DN_NR] = {0.0f, 0.0f};
+            if (a.dn_type == 11u) dot_q3k<DN_NR>(wp, nb, A + a.act_off + k * FF, lane, sumf);
+            else                  dot_q2k<DN_NR>(wp, nb, A + a.act_off + k * FF, lane, sumf);
+            acc[0] = fmaf(weight, sumf[0], acc[0]);
+            acc[1] = fmaf(weight, sumf[1], acc[1]);
+        }
+    } else {
+        for (int s = 0; s < 9; s++) {
+            const int f = lane + 32 * s, k = f / 36, b = f % 36;
+            const float4 *x4 = (const float4 *) (A + a.act_off + k * FF + b * 32);
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = x4[i];
+            const int e = (int) A[a.sel_off + k];
+            if (e < 0) continue;
+            const uchar *expert = W + base + (ulong) e * a.dn_expert_bytes;
+            if constexpr (Direct) expert = hot->expert(expert, e, a.dn_expert_bytes, hot->dn_lo, hot->dn_hi);
+            down_rows<DN_NR>(expert, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         const float y = simd_sum(acc[rr]);

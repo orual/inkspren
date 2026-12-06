@@ -1,7 +1,9 @@
 //! CPU-only native GPU weight binding. The common graph binds the physical layers once; each format
 //! owns its projection types, expert operands, and device allocation layout.
 
-use inkspren_core::gguf::{type_name, Gguf, Tensor, Value, T_F32, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0};
+use inkspren_core::gguf::{
+    type_name, Gguf, Tensor, Value, T_F32, T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0,
+};
 
 pub(crate) mod abi;
 pub(crate) mod arena;
@@ -358,6 +360,8 @@ pub struct BoundModel<F: WeightFormat> {
     pub output_res_query: u32,
     /// unpadded vocabulary; `tok_embd.rows` / `output.rows` carry the padded count
     pub n_vocab: usize,
+    /// per-expert FFN width (`1152` for standard Inkling-2-Mini, `1024` for compressed FF1024)
+    pub ff: usize,
     pub eps: f32,
     pub log_alpha: f32,
     pub log_floor: f32,
@@ -427,8 +431,18 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     kv(&a("attention.value_length"), HD)?;
     kv(&a("attention.key_length_swa"), HD)?;
     kv(&a("attention.value_length_swa"), HD)?;
-    kv(&a("feed_forward_length"), FF)?;
-    kv(&a("expert_feed_forward_length"), FF)?;
+    let ff = ku(&g, &a("expert_feed_forward_length"))? as usize;
+    if ff != FF && ff != 1024 {
+        return Err(crate::ModelError::UnexpectedMetadataValue {
+            key: a("expert_feed_forward_length").into(),
+            expected: FF,
+            got: ff as u64,
+        }
+        .into());
+    }
+    if g.kv.contains_key(a("feed_forward_length").as_str()) {
+        kv(&a("feed_forward_length"), ff)?;
+    }
     let ints = |k: &str, want: usize| -> Result<(), Er> {
         match g.kv.get(k) {
             Some(Value::AI(v)) if v.len() == N_PHYS => {
@@ -522,7 +536,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
         };
         let kconvp = conv(n("attn_k_conv_proj.weight"))?;
         let vconvp = conv(n("attn_v_conv_proj.weight"))?;
-        let experts = format.experts(&mut set, &mut pb, &g, i)?;
+        let experts = format.experts(&mut set, &mut pb, &g, i, ff)?;
         let layer = Layer {
             swa,
             wq,
@@ -617,6 +631,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
         output_norm,
         output_res_query,
         n_vocab,
+        ff,
         eps,
         log_alpha,
         log_floor,
@@ -668,6 +683,7 @@ trait BindFormat: WeightFormat {
         pb: &mut Pb,
         g: &Gguf,
         layer: usize,
+        ff: usize,
     ) -> Result<Self::Experts, Er>;
     fn embedding(&self, set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<QW, Er> {
         qw(set, g, "token_embd.weight", &[T_Q4_K], &[E as u64, rows])
@@ -739,20 +755,28 @@ impl BindFormat for Q4 {
         _pb: &mut Pb,
         g: &Gguf,
         layer: usize,
+        ff: usize,
     ) -> Result<Q4Experts, Er> {
+        let gu_shape = [E as u64, (2 * ff) as u64, NEXP as u64];
+        let dn_shape = [ff as u64, E as u64, NEXP as u64];
         let gu = qw(
             set,
             g,
             &format!("blk.{layer}.ffn_gate_up_exps.weight"),
-            &[T_Q4_K],
-            &GU_SHAPE,
+            &[T_Q4_K, T_Q3_K, T_Q2_K],
+            &gu_shape,
         )?;
+        let dn_tys: &[u32] = if ff == FF {
+            &[T_Q8_0, T_Q5_0]
+        } else {
+            &[T_Q3_K, T_Q2_K]
+        };
         let dn = qw(
             set,
             g,
             &format!("blk.{layer}.ffn_down_exps.weight"),
-            &[T_Q8_0, T_Q5_0],
-            &DOWN_SHAPE,
+            dn_tys,
+            &dn_shape,
         )?;
         Ok(Q4Experts { gu, dn })
     }

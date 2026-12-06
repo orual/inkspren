@@ -60,7 +60,9 @@ impl DraftRuntime {
     }
 
     fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool, start: usize) -> Result<Self> {
-        if !registered && !assets::is_draft_target(model)? {
+        let q6_dflash2 =
+            kind == DraftKind::DFlash2 && e.model.output.ty == inkspren_core::gguf::T_Q6_K;
+        if !q6_dflash2 && !registered && !assets::is_draft_target(model)? {
             return Err(crate::DraftError::RequiresRegisteredIq3Target.into());
         }
         let paths = assets::resolve_draft(kind)?;
@@ -123,7 +125,9 @@ pub(super) struct DraftSource {
 #[cfg(feature = "serve")]
 impl DraftSource {
     fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool) -> Result<Self> {
-        if !registered && !assets::is_draft_target(model)? {
+        let q6_dflash2 =
+            kind == DraftKind::DFlash2 && e.model.output.ty == inkspren_core::gguf::T_Q6_K;
+        if !q6_dflash2 && !registered && !assets::is_draft_target(model)? {
             return Err(crate::DraftError::RequiresRegisteredIq3Target.into());
         }
         let paths = assets::resolve_draft(kind)?;
@@ -176,8 +180,10 @@ impl Engine {
             Some("drafting requires run, chat, or serve")
         } else if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
-        } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
-            Some("drafting requires native IQ3; use --model iq3")
+        } else if self.model.uses_mixed_iq()
+            || (!self.device.uses_native_iq3_prefill() && !self.device.can_verify_native())
+        {
+            Some("drafting requires resident native IQ3 or Q4/Q3_K weights")
         } else {
             None
         };
@@ -202,6 +208,9 @@ impl Engine {
             return Ok(());
         }
         let candidates: &[DraftKind] = match opts.drafter {
+            DrafterChoice::Auto if self.model.output.ty == inkspren_core::gguf::T_Q6_K => {
+                &[DraftKind::DFlash2]
+            }
             DrafterChoice::Auto => &[DraftKind::DFlash2, DraftKind::DSpark],
             DrafterChoice::DFlash2 => &[DraftKind::DFlash2],
             DrafterChoice::DSpark => &[DraftKind::DSpark],
@@ -235,7 +244,8 @@ impl Engine {
             // Defer DFlash2 allocation until the final 2048-token sliding window of prefill
             // so long prefills keep +549 MiB VRAM and skip redundant ring overwrites.
             if opts.drafter.explicit() {
-                if !opts.registered_iq3 && !assets::is_draft_target(Path::new(&opts.model))? {
+                let q6_dflash2 = self.model.output.ty == inkspren_core::gguf::T_Q6_K;
+                if !q6_dflash2 && !opts.registered_iq3 && !assets::is_draft_target(Path::new(&opts.model))? {
                     return Err(crate::DraftError::RequiresRegisteredIq3Target.into());
                 }
                 assets::resolve_draft(DraftKind::DFlash2)?;
@@ -311,8 +321,10 @@ impl Engine {
     ) -> Result<()> {
         let blocked = if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
-        } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
-            Some("drafting requires native IQ3; use --model iq3")
+        } else if self.model.uses_mixed_iq()
+            || (!self.device.uses_native_iq3_prefill() && !self.device.can_verify_native())
+        {
+            Some("drafting requires resident native IQ3 or Q4/Q3_K weights")
         } else {
             None
         };

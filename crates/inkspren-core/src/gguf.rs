@@ -9,6 +9,8 @@ pub const T_F32: u32 = 0;
 pub const T_Q4_0: u32 = 2;
 pub const T_Q5_0: u32 = 6;
 pub const T_Q8_0: u32 = 8;
+pub const T_Q2_K: u32 = 10;
+pub const T_Q3_K: u32 = 11;
 pub const T_Q4_K: u32 = 12;
 pub const T_Q6_K: u32 = 14;
 pub const T_Q5_K: u32 = 13;
@@ -31,6 +33,8 @@ pub fn type_block(t: u32) -> (usize, usize) {
         2 => (18, 32),
         6 => (22, 32),
         8 => (34, 32),
+        T_Q2_K => (84, 256),
+        T_Q3_K => (110, 256),
         12 => (144, 256),
         T_Q5_K => (176, 256),
         T_Q6_K => (210, 256),
@@ -50,7 +54,7 @@ pub fn type_block(t: u32) -> (usize, usize) {
 pub fn type_name(t: u32) -> &'static str {
     match t {
         0 => "F32", 1 => "F16", 30 => "BF16", 2 => "Q4_0", 6 => "Q5_0", 8 => "Q8_0",
-        T_Q4_K => "Q4_K", T_Q5_K => "Q5_K", T_Q6_K => "Q6_K",
+        T_Q2_K => "Q2_K", T_Q3_K => "Q3_K", T_Q4_K => "Q4_K", T_Q5_K => "Q5_K", T_Q6_K => "Q6_K",
         T_IQ2_XXS => "IQ2_XXS", T_IQ2_XS => "IQ2_XS", T_IQ3_XXS => "IQ3_XXS",
         T_IQ4_NL => "IQ4_NL", T_IQ2_S => "IQ2_S", T_NVFP4 => "NVFP4",
         T_IQ1_S => "IQ1_S", T_IQ4_XS => "IQ4_XS", T_Q2_0 => "Q2_0", _ => "?",

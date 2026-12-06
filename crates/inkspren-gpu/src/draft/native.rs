@@ -2,7 +2,7 @@
 
 use crate::{driver, model::E, Engine, Result};
 use inkspren_core::assets::{DraftAssets, DraftKind};
-use inkspren_core::gguf::{T_F32, T_Q4_K, T_Q5_K};
+use inkspren_core::gguf::{T_F32, T_Q4_K, T_Q5_K, T_Q6_K};
 use driver::{Buffer, DevicePtr, Stream};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -20,6 +20,7 @@ struct Config {
     stream: *mut c_void,
     embedding: *const u8,
     head: *const u8,
+    head_ty: u32,
     norm: *const f32,
 }
 
@@ -120,10 +121,13 @@ impl Drafter {
         let emb = g.tensor("token_embd.weight");
         let head = g.tensor("output.weight");
         let norm = g.tensor("token_embd_norm.weight");
+        let head_ok = head.ty == T_Q5_K || (head.ty == T_Q6_K && paths.kind == DraftKind::DFlash2);
         if emb.ne != [E as u64, 201_024]
             || head.ne != emb.ne
             || norm.ne != [E as u64]
-            || (emb.ty, head.ty, norm.ty) != (T_Q4_K, T_Q5_K, T_F32)
+            || emb.ty != T_Q4_K
+            || !head_ok
+            || norm.ty != T_F32
             || e.model.n_vocab != 200_058
         {
             return Err(crate::DraftError::UnsupportedTargetWeights.into());
@@ -149,6 +153,7 @@ impl Drafter {
             stream: driver::raw_stream_ptr(&stream),
             embedding: g.bytes(emb).as_ptr(),
             head: e.device.resident_draft_head(e.model.output)?,
+            head_ty: head.ty,
             norm: g.bytes(norm).as_ptr().cast(),
         };
         let mut error = [0; 512];

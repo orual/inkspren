@@ -5,8 +5,8 @@ namespace ink_routed_q4 {
 struct ActivationGroup { ink_routed_gu::Q8Group values; int32_t sum; };
 static_assert(sizeof(ActivationGroup) == 40 && sizeof(ink_routed_gu::Tile) == 12);
 
-// Compact perm and sparse each admit tokens*TOPK; the busy threshold of eight
-// bounds ceil(count/16) tiles by tokens. All regions are word-aligned.
+// Compact perm and sparse each admit tokens*TOPK; tiles holds up to tokens + NEXP entries
+// (covering both busy >=8 and Q3_K all-experts >=1). All regions are word-aligned.
 struct Scratch {
     uint32_t *base;
     uint32_t tokens;
@@ -16,7 +16,12 @@ struct Scratch {
     __device__ ink_routed_gu::Tile *tiles() const {
         return reinterpret_cast<ink_routed_gu::Tile *>(sparse() + tokens * TOPK);
     }
-    __device__ ActivationGroup *quant() const { return reinterpret_cast<ActivationGroup *>(tiles() + tokens); }
+    __device__ ActivationGroup *quant() const {
+        return reinterpret_cast<ActivationGroup *>(tiles() + tokens + NEXP);
+    }
+    __device__ half *down_out() const {
+        return reinterpret_cast<half *>(quant() + tokens * (TOPK * (FF / 32)));
+    }
 };
 
 // Grouped down (CUDA): per token, TOPK weighted output planes of E words at sum_off, then the
