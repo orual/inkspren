@@ -1,6 +1,7 @@
 /target/
 /target_indexer/
 /tools/indexer_distill/checkpoints/
+/data/
 /build/
 /models/
 /experiments/
@@ -14,7 +15,9 @@
 .venv/
 __pycache__/
 .ruff_cache/
+.rocprofv3/
 .lavish/
 benchmarks/harness/.env
 benchmarks/harness/*.env
 /tools/indexer_distill/checkpoints/
+/data/

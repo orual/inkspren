@@ -1,0 +1,10 @@
+[
+  {"name": "user_input", "direction": "input"},
+  {"name": "agent_msg_input", "direction": "input"},
+  {"name": "tool_input", "direction": "input"},
+  {"name": "thinking", "direction": "output"},
+  {"name": "user_output", "direction": "output"},
+  {"name": "agent_msg_output", "direction": "output"},
+  {"name": "tool_calls", "direction": "output"},
+  {"name": "system_input", "direction": "input"}
+]
