@@ -245,20 +245,20 @@ def _lora_pairs(tensors):
     return loras
 
 
-def _embedding_dim(t, name):
+def _embedding_dim(t, name, n_channels=CHANNELS):
     if t["dtype"] != "f32":
         raise ValueError(f"tensor {name} must be f32, got {t['dtype']}")
-    if len(t["shape"]) != 2 or t["shape"][0] != CHANNELS:
+    if len(t["shape"]) != 2 or t["shape"][0] != n_channels:
         raise ValueError(
-            f"tensor {name}: expected shape [{CHANNELS}, dim], got {t['shape']}"
+            f"tensor {name}: expected shape [{n_channels}, dim], got {t['shape']}"
         )
     return t["shape"][1]
 
 
-def _check_channel_embeddings(tensors, dims):
+def _check_channel_embeddings(tensors, dims, n_channels=CHANNELS):
     for name in ("channel_embedding.weight", "output_channel_embedding.weight"):
         if name in tensors:
-            dims.append((name, _embedding_dim(tensors[name], name)))
+            dims.append((name, _embedding_dim(tensors[name], name, n_channels)))
 
 
 def _check_output_head(tensors, dims):
@@ -432,8 +432,9 @@ def parse_adapter(raw):
     tensors = _tensor_map(header, payload)
     loras = _lora_pairs(tensors)
     dims = []
+    n_channels = len(header["channels"]) if isinstance(header.get("channels"), list) else CHANNELS
     out_head_rank = _check_output_head(tensors, dims)
-    _check_channel_embeddings(tensors, dims)
+    _check_channel_embeddings(tensors, dims, n_channels)
     _check_deltas(tensors, dims)
     _check_structural(tensors)
     _check_model_dims(dims)
