@@ -153,7 +153,15 @@ class ResidentLayer23(nn.Module):
         mid = attention_residual + (raw_wo + conv4(raw_wo, self.attn_post_conv, prev)) * inv_s5
         (u,) = depth((*bank, mid), self.ffn_res_query)
         x = rms(u, self.ffn_norm)
-        raw_ffn = self.routed_ffn(x)
+        if x.requires_grad and x.shape[0] > 2048:
+            from torch.utils.checkpoint import checkpoint as _ckpt
+            chunks = [
+                _ckpt(self.routed_ffn, x[i : i + 2048], use_reentrant=False)
+                for i in range(0, x.shape[0], 2048)
+            ]
+            raw_ffn = torch.cat(chunks, dim=0)
+        else:
+            raw_ffn = self.routed_ffn(x)
         cur = mid + (raw_ffn + conv4(raw_ffn, self.ffn_post_conv, prev)) * inv_s5
         (final_u,) = depth((*bank, cur), self.output_res_query)
         return rms(final_u, self.output_norm)

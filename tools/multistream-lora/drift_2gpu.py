@@ -107,7 +107,7 @@ def read_mscut_episodes(path: Path) -> list[dict]:
         m = len(sl)
         chs = np.array(sl["channel"], dtype=np.int64, copy=True)
         # Reconstruct channel-local 3-tap history indices matching rows.py::conv4.
-        hist: list[list[int]] = [[] for _ in range(7)]
+        hist: list[list[int]] = [[] for _ in range(32)]
         prev = np.full((m, 3), m, dtype=np.int64)
         for i, c in enumerate(chs):
             before = hist[c][-3:]
@@ -365,12 +365,15 @@ def main() -> None:
         _first_ep = json.loads(_f.readline())
         _n_in = len(_first_ep["ticks"][0]["inputs"]) if _first_ep.get("ticks") else 3
         if _n_in == 4:
-            layout_path = REPO_ROOT / "tools" / "multistream-data" / "layout_8ch.json"
+            layout_path = Path(__file__).resolve().parent.parent / "multistream-data" / "layout_8ch.json"
             channels_layout = json.loads(layout_path.read_text(encoding="utf-8"))
             n_channels = len(channels_layout)
             print(f"[drift] detected 8-channel layout ({layout_path.name}: 4 inputs incl. system_input@ch7, 4 outputs)", flush=True)
 
     device = torch.device(args.gpu0_device)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        torch.cuda.set_per_process_memory_fraction(0.85, device)
     thermal = ThermalGuard(card="card1")
     print(f"[drift] GPU0 consumer={device} ({torch.cuda.get_device_name(device)}) | {thermal.status_str()}", flush=True)
     print(f"[drift] GPU1 producer=device:{args.gpu1_device} ({args.inkspren_bin.name}, mode={args.mode})", flush=True)
@@ -557,16 +560,24 @@ def main() -> None:
                         opt.zero_grad(set_to_none=True)
                         h_all = layer23.forward_from_wo(raw_wo + wo_lora(in_wo), attn_res, bank, prev)
                         h_sup = h_all[sup]
-                        # Chunk supervised rows through 200k-vocab lm_head to keep VRAM <= 4 GiB!
+                        # Decoupled chunked lm_head backward: never retains the Layer-23 graph
+                        # across 200k-vocab chunks, keeping GPU 0 VRAM < 4 GiB even at 4096+ ticks!
                         total_sup = len(tgts)
                         ep_loss_val = 0.0
+                        grad_h_sup = torch.empty_like(h_sup)
                         for i in range(0, total_sup, args.batch_size):
                             j = min(total_sup, i + args.batch_size)
-                            logits = readout.forward_logits(h_sup[i:j], chs[i:j], slots[i:j], lm_head)
+                            h_chunk = h_sup[i:j].detach().requires_grad_(True)
+                            logits = readout.forward_logits(h_chunk, chs[i:j], slots[i:j], lm_head)
                             sub_loss = weighted_ce_loss(logits, tgts[i:j], args.silence_weight)
                             scale = (j - i) / total_sup
-                            (sub_loss * scale).backward(retain_graph=(j < total_sup))
+                            (sub_loss * scale).backward()
+                            assert h_chunk.grad is not None
+                            grad_h_sup[i:j] = h_chunk.grad
                             ep_loss_val += float(sub_loss.item()) * scale
+                            del logits, sub_loss, h_chunk
+                        h_sup.backward(grad_h_sup)
+                        del h_all, h_sup, grad_h_sup
                         torch.nn.utils.clip_grad_norm_(params, 1.0)
                         opt.step()
                         losses.append(ep_loss_val)

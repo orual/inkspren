@@ -1,6 +1,9 @@
 #include "dense_dequant.h"
 #include "routed_codebooks.h"
 #include "routed_gu_layout.h"
+#ifdef INK_FAST_WMMA
+#include "gpu_compat.h"
+#endif
 
 namespace {
 using namespace ink_quant;
@@ -100,10 +103,81 @@ template<bool InputGrad, int Type = -1>
 __device__ __forceinline__ void project_tile(const float *x, const void *w, float *out,
                                              uint first, uint rows, uint inputs, uint outputs) {
     constexpr uint Tile = PROJECT_TILE;
-    __shared__ float a[Tile][Tile], b[Tile][Tile + 1];
     const uint tx = threadIdx.x, ty = threadIdx.y;
-    const uint row = first + ty, col = blockIdx.x * Tile + tx;
     const uint depth = InputGrad ? outputs : inputs, width = InputGrad ? inputs : outputs;
+#ifdef INK_FAST_WMMA
+    // 4-wave FP16->FP32 hardware WMMA over K_STEP=64 (16x16 output tile, same block (16,16) ABI).
+    constexpr uint K_STEP = 64;
+    __shared__ _Float16 a_h[Tile][K_STEP + 8];
+    __shared__ _Float16 b_h[Tile][K_STEP + 8];
+    __shared__ float acc_lds[4][Tile][Tile + 1];
+    const uint tid = ty * Tile + tx;
+    const uint wave = tid >> 5, lane = tid & 31u;
+    const uint col_lane = lane & 15u, plane = lane >> 4;
+    const uint col0 = blockIdx.x * Tile;
+    const uint lr = tid >> 4, lc0 = (tid & 15u) * 4u;
+    F32x8 acc = {};
+    for (uint k = 0; k < depth; k += K_STEP) {
+        const uint a_row = first + lr;
+        const bool a_row_ok = a_row < rows;
+        const uint b_wrow = col0 + lr;
+        const bool b_col_ok = b_wrow < width;
+#pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            const uint kk = k + lc0 + j;
+            const bool k_ok = kk < depth;
+            a_h[lr][lc0 + j] = (a_row_ok && k_ok)
+                ? static_cast<_Float16>(x[size_t(a_row) * depth + kk])
+                : static_cast<_Float16>(0.0f);
+            if constexpr (InputGrad) {
+                b_h[lr][lc0 + j] = (b_col_ok && k_ok)
+                    ? static_cast<_Float16>(tile_weight<Type>(w, size_t(kk) * inputs + b_wrow))
+                    : static_cast<_Float16>(0.0f);
+            } else {
+                b_h[lr][lc0 + j] = (b_col_ok && k_ok)
+                    ? static_cast<_Float16>(tile_weight<Type>(w, size_t(b_wrow) * inputs + kk))
+                    : static_cast<_Float16>(0.0f);
+            }
+        }
+        __syncthreads();
+        if (wave < 4u) {
+            const uint k_off = wave * 16u;
+            const WmmaF16Frag bf = ink_wmma_f16_from_planes(
+                [&](uint32_t pl) {
+                    F16x8 v;
+                    ink_memcpy(&v, &b_h[col_lane][k_off + pl * 8u], sizeof(v));
+                    return v;
+                },
+                plane);
+            const WmmaF16Frag af = ink_wmma_f16_from_planes(
+                [&](uint32_t pl) {
+                    F16x8 v;
+                    ink_memcpy(&v, &a_h[col_lane][k_off + pl * 8u], sizeof(v));
+                    return v;
+                },
+                plane);
+            // C[m=col_idx, n=row_idx] = sum_k B[col_idx, k] * A[row_idx, k]
+            acc = ink_wmma_f16_native(bf, af, acc);
+        }
+        __syncthreads();
+    }
+    if (wave < 4u) {
+        acc = ink_wmma_finish(acc);
+        const uint m0 = plane * 8u;
+#pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            acc_lds[wave][col_lane][m0 + i] = acc[i];
+        }
+    }
+    __syncthreads();
+    const uint row = first + ty, col = col0 + tx;
+    if (row < rows && col < width) {
+        out[size_t(row) * width + col] =
+            acc_lds[0][ty][tx] + acc_lds[1][ty][tx] + acc_lds[2][ty][tx] + acc_lds[3][ty][tx];
+    }
+#else
+    __shared__ float a[Tile][Tile], b[Tile][Tile + 1];
+    const uint row = first + ty, col = blockIdx.x * Tile + tx;
     float sum = 0.0f, error = 0.0f;
     for (uint k = 0; k < depth; k += Tile) {
         a[ty][tx] = row < rows && k + tx < depth ? x[size_t(row) * depth + k + tx] : 0.0f;
@@ -127,6 +201,7 @@ __device__ __forceinline__ void project_tile(const float *x, const void *w, floa
         __syncthreads();
     }
     if (row < rows && col < width) out[size_t(row) * width + col] = sum + error;
+#endif
 }
 template<bool InputGrad, int Type = -1>
 __device__ __forceinline__ void project(const float *x, const void *w, float *out,
