@@ -22,6 +22,14 @@
 // ----------------------------------------------------------------------------
 // Compile-time target architecture classification (device pass)
 // ----------------------------------------------------------------------------
+#if defined(__GFX10__) || defined(__gfx1030__) || defined(__gfx1031__) || \
+    defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+    defined(__gfx1036__)
+#  define NIB_ARCH_RDNA2 1
+#else
+#  define NIB_ARCH_RDNA2 0
+#endif
+
 #if defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
@@ -36,10 +44,10 @@
 #  define NIB_ARCH_RDNA4 0
 #endif
 
-#define NIB_ARCH_RDNA (NIB_ARCH_RDNA3 || NIB_ARCH_RDNA4)
+#define NIB_ARCH_RDNA (NIB_ARCH_RDNA2 || NIB_ARCH_RDNA3 || NIB_ARCH_RDNA4)
 
 #if defined(__HIP_DEVICE_COMPILE__) && !NIB_ARCH_RDNA
-#  error "Nib device kernels require AMD RDNA3/3.5 (gfx1100-gfx1103, gfx1150-gfx1151) or RDNA4 (gfx1200-gfx1201)."
+#  error "Nib device kernels require AMD RDNA2 (gfx1030-gfx1036), RDNA3/3.5 (gfx1100-gfx1103, gfx1150-gfx1151), or RDNA4 (gfx1200-gfx1201)."
 #endif
 
 // Tight amdgpu_num_vgpr() caps tuned for RDNA3's 512-VGPR/SIMD occupancy grid.
@@ -106,6 +114,8 @@ inline const NibDeviceInfo & nib_device_info(int dev = -1) {
             } else if (std::strncmp(info.gcn_arch, "gfx11", 5) == 0) {
                 info.is_rdna3 = true;
                 std::strcpy(info.arch_family, "RDNA3");
+            } else if (std::strncmp(info.gcn_arch, "gfx10", 5) == 0) {
+                std::strcpy(info.arch_family, "RDNA2");
             } else {
                 std::strcpy(info.arch_family, "AMD GPU");
             }
@@ -194,7 +204,7 @@ inline bool nib_check_runtime_device(const char * compiled_targets, bool verbose
 //                consumer executes global_inv scope:SCOPE_DEV.
 static __device__ __forceinline__ void nib_flush_stores() {
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-#if NIB_ARCH_RDNA3
+#if NIB_ARCH_RDNA2 || NIB_ARCH_RDNA3
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
 #elif NIB_ARCH_RDNA4
     asm volatile("s_wait_storecnt 0x0" ::: "memory");
@@ -203,7 +213,7 @@ static __device__ __forceinline__ void nib_flush_stores() {
 
 static __device__ __forceinline__ void nib_inv_l0_l1() {
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-#if NIB_ARCH_RDNA3
+#if NIB_ARCH_RDNA2 || NIB_ARCH_RDNA3
     asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv" ::: "memory");
 #elif NIB_ARCH_RDNA4
     asm volatile("global_inv scope:SCOPE_DEV" ::: "memory");
@@ -211,10 +221,10 @@ static __device__ __forceinline__ void nib_inv_l0_l1() {
 }
 
 // Volatile LDS wait + workgroup barrier.
-// Uses explicit inline asm on both RDNA3 and RDNA4 so that pin_wmma_acc's
+// Uses explicit inline asm on RDNA2, RDNA3, and RDNA4 so that pin_wmma_acc's
 // volatile asm cannot sink across the barrier (clang 22 ROCm 7.2.x scheduling).
 static __device__ __forceinline__ void nib_wait_lds_barrier() {
-#if NIB_ARCH_RDNA3
+#if NIB_ARCH_RDNA2 || NIB_ARCH_RDNA3
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #elif NIB_ARCH_RDNA4
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff" ::: "memory");
@@ -225,7 +235,7 @@ static __device__ __forceinline__ void nib_wait_lds_barrier() {
 
 // Variant with vector-memory load-counter hint (used after K*Q^T in sparse FA).
 static __device__ __forceinline__ void nib_wait_lds_barrier_vmhint() {
-#if NIB_ARCH_RDNA3
+#if NIB_ARCH_RDNA2 || NIB_ARCH_RDNA3
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier\n\ts_waitcnt vmcnt(63)" ::: "memory");
 #elif NIB_ARCH_RDNA4
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff\n\ts_wait_loadcnt 0x3f" ::: "memory");
@@ -251,7 +261,7 @@ static __device__ __forceinline__ void nib_wait_lds_barrier_vmhint() {
 // ----------------------------------------------------------------------------
 typedef float nib_float8_t __attribute__((ext_vector_type(8)));
 
-#if NIB_ARCH_RDNA4
+#if NIB_ARCH_RDNA4 || NIB_ARCH_RDNA2
 typedef _Float16 nib_wmma_hfrag_t __attribute__((ext_vector_type(8)));
 static constexpr int NIB_WMMA_HFRAG_U32S = 4;
 
@@ -265,7 +275,43 @@ static __device__ __forceinline__ int nib_wmma_c_row(int half_w, int idx) {
 
 static __device__ __forceinline__ nib_float8_t nib_wmma_f32_16x16x16_f16(
         nib_wmma_hfrag_t a, nib_wmma_hfrag_t b, nib_float8_t c) {
+#if NIB_ARCH_RDNA4
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    using F16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    uint32_t au[4], bu[4];
+    __builtin_memcpy(au, &a, sizeof(au));
+    __builtin_memcpy(bu, &b, sizeof(bu));
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t bx = __builtin_amdgcn_permlanex16(0u, bu[p], 0x76543210u, 0xFEDCBA98u, false, false);
+        const uint32_t lo_u = lo_half ? bu[p] : bx;
+        const uint32_t hi_u = lo_half ? bx : bu[p];
+        F16x2 blo, bhi;
+        __builtin_memcpy(&blo, &lo_u, sizeof(F16x2));
+        __builtin_memcpy(&bhi, &hi_u, sizeof(F16x2));
+        const uint32_t ax_swap = __builtin_amdgcn_permlanex16(0u, au[p], 0xFEDCBA98u, 0x76543210u, false, false);
+        const uint32_t ax_id   = __builtin_amdgcn_permlanex16(0u, au[p], 0x76543210u, 0xFEDCBA98u, false, false);
+        const uint32_t as_swap = __builtin_amdgcn_permlane16(0u, au[p], 0xFEDCBA98u, 0x76543210u, false, false);
+        const uint32_t alo_r = lo_half ? au[p] : ax_swap;
+        const uint32_t ahi_r = lo_half ? ax_id : as_swap;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t sel = 0x11111111u * uint32_t(i);
+            const uint32_t a_lo_u = __builtin_amdgcn_permlane16(0u, alo_r, sel, sel, false, false);
+            const uint32_t a_hi_u = __builtin_amdgcn_permlane16(0u, ahi_r, sel, sel, false, false);
+            F16x2 alo, ahi;
+            __builtin_memcpy(&alo, &a_lo_u, sizeof(F16x2));
+            __builtin_memcpy(&ahi, &a_hi_u, sizeof(F16x2));
+            float s = c[i];
+            s = __builtin_amdgcn_fdot2(alo, blo, s, false);
+            s = __builtin_amdgcn_fdot2(ahi, bhi, s, false);
+            c[i] = s;
+        }
+    }
+    return c;
+#endif
 }
 
 static __device__ __forceinline__ nib_wmma_hfrag_t nib_lds_wmma_frag(

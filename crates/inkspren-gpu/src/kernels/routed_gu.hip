@@ -929,6 +929,28 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
                         float gscale[8];
                         #pragma unroll
                         for (uint32_t i = 0; i < 8; ++i) gscale[i] = ink_shfl32(sg, int(ink_wmma_row(half, i)));
+#if defined(__GFX10__)
+                        I32x8 ng[NT]{};
+                        #pragma unroll
+                        for (uint32_t s = 0; s < steps; ++s) {
+                            const uint32_t base_w = (first_step + s) * 4u;
+                            ink_wmma_s8_multi<NT>(
+                                wg_i8[s],
+                                [&](uint32_t t, uint32_t pl) {
+                                    const Q8Group &xt = staged[t][gl][token];
+                                    return I32x2{int32_t(xt.q[base_w + pl * 2u]), int32_t(xt.q[base_w + pl * 2u + 1u])};
+                                },
+                                ng);
+                        }
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const float xd = staged[t][gl][token].d;
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                gate[t][i] = fmaf(gscale[i] * xd, float(ng[t][i]), gate[t][i]);
+                            }
+                        }
+#else
                         #pragma unroll
                         for (uint32_t t = 0; t < NT; ++t) {
                             const Q8Group &xt = staged[t][gl][token];
@@ -943,6 +965,7 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
                             }
                             __builtin_amdgcn_sched_barrier(0);
                         }
+#endif
 
                         WmmaS8Frag wu_i8[steps];
                         #pragma unroll
@@ -953,6 +976,28 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
                         float uscale[8];
                         #pragma unroll
                         for (uint32_t i = 0; i < 8; ++i) uscale[i] = ink_shfl32(su, int(ink_wmma_row(half, i)));
+#if defined(__GFX10__)
+                        I32x8 nu[NT]{};
+                        #pragma unroll
+                        for (uint32_t s = 0; s < steps; ++s) {
+                            const uint32_t base_w = (first_step + s) * 4u;
+                            ink_wmma_s8_multi<NT>(
+                                wu_i8[s],
+                                [&](uint32_t t, uint32_t pl) {
+                                    const Q8Group &xt = staged[t][gl][token];
+                                    return I32x2{int32_t(xt.q[base_w + pl * 2u]), int32_t(xt.q[base_w + pl * 2u + 1u])};
+                                },
+                                nu);
+                        }
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const float xd = staged[t][gl][token].d;
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                up[t][i] = fmaf(uscale[i] * xd, float(nu[t][i]), up[t][i]);
+                            }
+                        }
+#else
                         #pragma unroll
                         for (uint32_t t = 0; t < NT; ++t) {
                             const Q8Group &xt = staged[t][gl][token];
@@ -967,6 +1012,7 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
                             }
                             __builtin_amdgcn_sched_barrier(0);
                         }
+#endif
                     }
                 }
                 __syncthreads();

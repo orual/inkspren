@@ -169,6 +169,14 @@ __device__ __forceinline__ void project_lds(
             #pragma unroll 1
             for (uint kl = 0; kl < 4u; ++kl) {
                 const WmmaF16Frag wf = ink_wmma_prep_f16(fragment(*w, k_base + kl, frag, d, dm));
+#if defined(__GFX10__)
+                ink_wmma_f16_multi<NT>(
+                    wf,
+                    [&](uint32_t t, uint32_t pl) {
+                        return __builtin_bit_cast(F16x8, x_lds[kl][t][pl][col]);
+                    },
+                    c);
+#else
                 #pragma unroll
                 for (uint t = 0; t < NT; ++t) {
                     const WmmaF16Frag xf = ink_wmma_f16_from_planes(
@@ -176,6 +184,7 @@ __device__ __forceinline__ void project_lds(
                     c[t] = ink_wmma_f16_native(wf, xf, c[t]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
+#endif
             }
             __syncthreads();
         }
@@ -211,7 +220,15 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
 #endif
 } // namespace
 
+#if defined(__GFX10__)
+extern "C" __global__ __launch_bounds__(128, 1) void k_mv_qk_wmma(
+    [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB,
+    [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS,
+    [[maybe_unused]] int *toks, INK_PACK_PARAM
+) {
+#else
 INK_KERNEL(k_mv_qk_wmma) {
+#endif
     (void)KV; (void)CS; (void)toks;
     const auto &batch = arg_view<MvQ8Args>(packed_args);
     const auto &args = batch.mv;

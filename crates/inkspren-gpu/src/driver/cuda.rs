@@ -147,6 +147,10 @@ pub(crate) fn device_ordinal() -> crate::Result<usize> {
     Ok(raw.map(|s| s.parse()).transpose()?.unwrap_or(0))
 }
 
+pub(crate) fn has_wmma(_ctx: &Context) -> bool {
+    true
+}
+
 pub(crate) fn validate_device(ctx: &Arc<Context>) -> crate::Result<PathBuf> {
     let (major, minor) = ctx.compute_capability()?;
     let warp = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_WARP_SIZE)?;

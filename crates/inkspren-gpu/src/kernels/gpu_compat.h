@@ -430,7 +430,11 @@ __device__ __forceinline__ void ink_atomic_store_release(uint32_t *ptr, uint32_t
 __device__ __forceinline__ void ink_trap() { __builtin_trap(); }
 
 __device__ __forceinline__ int ink_dot4_s8(uint32_t a, uint32_t b, int sum = 0) {
+#if defined(__GFX10__)
+    return __builtin_amdgcn_sdot4(int(a), int(b), sum, false);
+#else
     return __builtin_amdgcn_sudot4(true, int(a), true, int(b), sum, false);
+#endif
 }
 
 using F16x8 = _Float16 __attribute__((ext_vector_type(8)));
@@ -649,8 +653,81 @@ __device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x
 __device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(F16x8 a, F16x8 b, F32x8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
+#elif defined(__GFX10__)
+// RDNA 2 (gfx1030..gfx1036) Wave32 16x16x16 WMMA fallback using canonical GFX12 lane
+// layout: lane = col + 16*plane (col in 0..15, plane in 0..1); a[lane] holds row=col,
+// k=8*plane..8*plane+7; b[lane] holds col=col, k=8*plane..8*plane+7; acc[i] holds
+// (row=(plane<<3)|i, col). Uses 100% VALU v_permlane16/v_permlanex16 + hardware
+// v_dot4_i32_i8 (sdot4) and v_dot2_f32_f16 (fdot2), with ZERO ds_bpermute and ZERO LDS.
+__device__ __forceinline__ void ink_gfx10_prep_a_word(
+    uint32_t v, bool lo_half, uint32_t &lo_r, uint32_t &hi_r) {
+    // plane 0 (lanes 0..15) needs plane-0 rows 0..7 in local 0..7, plane-1 rows 0..7 in local 0..7.
+    // plane 1 (lanes 16..31) needs plane-0 rows 8..15 in local 0..7, plane-1 rows 8..15 in local 0..7.
+    const uint32_t x_swap = __builtin_amdgcn_permlanex16(0u, v, 0xFEDCBA98u, 0x76543210u, false, false);
+    const uint32_t x_id   = __builtin_amdgcn_permlanex16(0u, v, 0x76543210u, 0xFEDCBA98u, false, false);
+    const uint32_t s_swap = __builtin_amdgcn_permlane16(0u, v, 0xFEDCBA98u, 0x76543210u, false, false);
+    lo_r = lo_half ? v : x_swap;
+    hi_r = lo_half ? x_id : s_swap;
+}
+
+__device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x8 acc) {
+    const bool lo_half = (threadIdx.x & 31u) < 16u;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const uint32_t bv = uint32_t(b[p]);
+        const uint32_t bx = __builtin_amdgcn_permlanex16(0u, bv, 0x76543210u, 0xFEDCBA98u, false, false);
+        const uint32_t b_lo = lo_half ? bv : bx;
+        const uint32_t b_hi = lo_half ? bx : bv;
+        uint32_t a_lo, a_hi;
+        ink_gfx10_prep_a_word(uint32_t(a[p]), lo_half, a_lo, a_hi);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t sel = 0x11111111u * uint32_t(i);
+            const uint32_t al = __builtin_amdgcn_permlane16(0u, a_lo, sel, sel, false, false);
+            const uint32_t ah = __builtin_amdgcn_permlane16(0u, a_hi, sel, sel, false, false);
+            int s = acc[i];
+            s = ink_dot4_s8(al, b_lo, s);
+            s = ink_dot4_s8(ah, b_hi, s);
+            acc[i] = s;
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(F16x8 a, F16x8 b, F32x8 c) {
+    using F16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    uint32_t au[4], bu[4];
+    __builtin_memcpy(au, &a, sizeof(au));
+    __builtin_memcpy(bu, &b, sizeof(bu));
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t bx = __builtin_amdgcn_permlanex16(0u, bu[p], 0x76543210u, 0xFEDCBA98u, false, false);
+        const uint32_t lo_u = lo_half ? bu[p] : bx;
+        const uint32_t hi_u = lo_half ? bx : bu[p];
+        F16x2 blo, bhi;
+        __builtin_memcpy(&blo, &lo_u, sizeof(F16x2));
+        __builtin_memcpy(&bhi, &hi_u, sizeof(F16x2));
+        uint32_t alo_r, ahi_r;
+        ink_gfx10_prep_a_word(au[p], lo_half, alo_r, ahi_r);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t sel = 0x11111111u * uint32_t(i);
+            const uint32_t a_lo_u = __builtin_amdgcn_permlane16(0u, alo_r, sel, sel, false, false);
+            const uint32_t a_hi_u = __builtin_amdgcn_permlane16(0u, ahi_r, sel, sel, false, false);
+            F16x2 alo, ahi;
+            __builtin_memcpy(&alo, &a_lo_u, sizeof(F16x2));
+            __builtin_memcpy(&ahi, &a_hi_u, sizeof(F16x2));
+            float s = c[i];
+            s = __builtin_amdgcn_fdot2(alo, blo, s, false);
+            s = __builtin_amdgcn_fdot2(ahi, bhi, s, false);
+            c[i] = s;
+        }
+    }
+    return c;
+}
 #elif defined(__HIP_DEVICE_COMPILE__)
-#  error "inkspren HIP WMMA requires __GFX11__ (RDNA 3/3.5) or __GFX12__ (RDNA 4)"
+#  error "inkspren HIP WMMA requires __GFX10__ (RDNA 2), __GFX11__ (RDNA 3/3.5), or __GFX12__ (RDNA 4)"
 #else
 __device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2, I32x2, I32x8 acc) {
     return acc;
@@ -668,6 +745,80 @@ __device__ __forceinline__ I32x8 ink_wmma_s8_native(WmmaS8Frag a, WmmaS8Frag b, 
 __device__ __forceinline__ F32x8 ink_wmma_f16_native(WmmaF16Frag a, WmmaF16Frag b, F32x8 c) {
     return ink_wmma_f32_16x16x16_f16(a, b, c);
 }
+
+#if defined(__GFX10__)
+template <uint32_t NT, class LoadBPlane>
+__device__ __forceinline__ void ink_wmma_f16_multi(
+    WmmaF16Frag a, LoadBPlane &&load_b_plane, F32x8 (&c)[NT]) {
+    using F16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    uint32_t au[4], alo_r[4], ahi_r[4];
+    __builtin_memcpy(au, &a, sizeof(au));
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        ink_gfx10_prep_a_word(au[p], lo_half, alo_r[p], ahi_r[p]);
+    }
+    F16x2 blo[NT][4], bhi[NT][4];
+#pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        const F16x8 bl = load_b_plane(t, 0u);
+        const F16x8 bh = load_b_plane(t, 1u);
+        __builtin_memcpy(blo[t], &bl, sizeof(blo[t]));
+        __builtin_memcpy(bhi[t], &bh, sizeof(bhi[t]));
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t sel = 0x11111111u * uint32_t(i);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t lo_u = __builtin_amdgcn_permlane16(0u, alo_r[p], sel, sel, false, false);
+            const uint32_t hi_u = __builtin_amdgcn_permlane16(0u, ahi_r[p], sel, sel, false, false);
+            F16x2 alo, ahi;
+            __builtin_memcpy(&alo, &lo_u, sizeof(F16x2));
+            __builtin_memcpy(&ahi, &hi_u, sizeof(F16x2));
+#pragma unroll
+            for (uint32_t t = 0; t < NT; ++t) {
+                float s = c[t][i];
+                s = __builtin_amdgcn_fdot2(alo, blo[t][p], s, false);
+                s = __builtin_amdgcn_fdot2(ahi, bhi[t][p], s, false);
+                c[t][i] = s;
+            }
+        }
+    }
+}
+
+template <uint32_t NT, class LoadBPlane>
+__device__ __forceinline__ void ink_wmma_s8_multi(
+    WmmaS8Frag a, LoadBPlane &&load_b_plane, I32x8 (&acc)[NT]) {
+    const bool lo_half = (threadIdx.x & 31u) < 16u;
+    uint32_t a_lo0, a_hi0, a_lo1, a_hi1;
+    ink_gfx10_prep_a_word(uint32_t(a[0]), lo_half, a_lo0, a_hi0);
+    ink_gfx10_prep_a_word(uint32_t(a[1]), lo_half, a_lo1, a_hi1);
+    I32x2 b_lo[NT], b_hi[NT];
+#pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        b_lo[t] = load_b_plane(t, 0u);
+        b_hi[t] = load_b_plane(t, 1u);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t sel = 0x11111111u * uint32_t(i);
+        const uint32_t al0 = __builtin_amdgcn_permlane16(0u, a_lo0, sel, sel, false, false);
+        const uint32_t al1 = __builtin_amdgcn_permlane16(0u, a_lo1, sel, sel, false, false);
+        const uint32_t ah0 = __builtin_amdgcn_permlane16(0u, a_hi0, sel, sel, false, false);
+        const uint32_t ah1 = __builtin_amdgcn_permlane16(0u, a_hi1, sel, sel, false, false);
+#pragma unroll
+        for (uint32_t t = 0; t < NT; ++t) {
+            int s = acc[t][i];
+            s = ink_dot4_s8(al0, uint32_t(b_lo[t][0]), s);
+            s = ink_dot4_s8(al1, uint32_t(b_lo[t][1]), s);
+            s = ink_dot4_s8(ah0, uint32_t(b_hi[t][0]), s);
+            s = ink_dot4_s8(ah1, uint32_t(b_hi[t][1]), s);
+            acc[t][i] = s;
+        }
+    }
+}
+#endif
 #endif
 
 #endif // __CUDACC__ vs __HIPCC__

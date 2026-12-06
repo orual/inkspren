@@ -402,8 +402,12 @@ __device__ __forceinline__ void tensor_attention(
 #endif
 
         // 3. Causal + SWA mask + inline relative-position bias (fast-skipped when dist >= EXT)
-        const bool tile_has_rel = Sliding || (tile_pos_min < kb + (BN - 1u) + (uint)EXT);
-        const bool tile_interior = !Sliding && !tile_has_rel && (kb + BN - 1u) <= tile_pos_min;
+        // Keep the Sliding branch opaque to LLVM so constant-folding doesn't merge Step 3
+        // into Steps 2/4 and blow past the VGPR budget (saves 24 VGPRs / +1 wave on gfx1201
+        // and eliminates 477 VGPR spills / 1832 B/lane scratch on gfx1030).
+        const bool opaque_sliding = Sliding && (a.pos != 0xFFFFFFFFu);
+        const bool tile_has_rel = opaque_sliding || (tile_pos_min < kb + (BN - 1u) + (uint)EXT);
+        const bool tile_interior = !opaque_sliding && !tile_has_rel && (kb + BN - 1u) <= tile_pos_min;
         if (!tile_interior) {
             float4 r0{}, r1{}, r2{}, r3{};
             if (tile_has_rel && valid_q) {

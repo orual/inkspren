@@ -120,6 +120,31 @@ __device__ __forceinline__ void project(
             dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
         }
 
+#if defined(__GFX10__)
+        I32x8 dots[NT]{};
+        ink_wmma_s8_multi<NT>(
+            a0,
+            [&](uint32_t t, uint32_t pl) {
+                const int32_t *xt = x_q[t][col];
+                return I32x2{xt[pl * 2u], xt[pl * 2u + 1u]};
+            },
+            dots);
+        ink_wmma_s8_multi<NT>(
+            a1,
+            [&](uint32_t t, uint32_t pl) {
+                const int32_t *xt = x_q[t][col];
+                return I32x2{xt[4u + pl * 2u], xt[4u + pl * 2u + 1u]};
+            },
+            dots);
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
+            const float xd = x_d[t][col];
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                c[t][i] = fmaf(float(dots[t][i]) * dw[i], xd, c[t][i]);
+            }
+        }
+#else
         #pragma unroll
         for (uint t = 0; t < NT; ++t) {
             const int32_t *xt = x_q[t][col];
@@ -133,6 +158,7 @@ __device__ __forceinline__ void project(
                 c[t][i] = fmaf(float(dots[i]) * dw[i], xd, c[t][i]);
             }
         }
+#endif
         __syncthreads();
     }
 
@@ -205,6 +231,31 @@ __device__ __forceinline__ void project_prequant(
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
 
+#if defined(__GFX10__)
+            I32x8 dots[NT]{};
+            ink_wmma_s8_multi<NT>(
+                a0,
+                [&](uint32_t t, uint32_t pl) {
+                    const uint32_t *xt = staged[kg][t][col];
+                    return I32x2{int32_t(xt[pl * 2u]), int32_t(xt[pl * 2u + 1u])};
+                },
+                dots);
+            ink_wmma_s8_multi<NT>(
+                a1,
+                [&](uint32_t t, uint32_t pl) {
+                    const uint32_t *xt = staged[kg][t][col];
+                    return I32x2{int32_t(xt[4u + pl * 2u]), int32_t(xt[4u + pl * 2u + 1u])};
+                },
+                dots);
+            #pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+                const float xd = __uint_as_float(staged[kg][t][col][8u]);
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    c[t][i] = fmaf(float(dots[t][i]) * dw[i], xd, c[t][i]);
+                }
+            }
+#else
             #pragma unroll
             for (uint t = 0; t < NT; ++t) {
                 const uint32_t *xt = staged[kg][t][col];
@@ -219,6 +270,7 @@ __device__ __forceinline__ void project_prequant(
                 }
                 __builtin_amdgcn_sched_barrier(0);
             }
+#endif
         }
         __syncthreads();
     }
@@ -263,7 +315,15 @@ INK_KERNEL(k_quant_x_q8) {
 #endif
 }
 
+#if defined(__GFX10__)
+extern "C" __global__ __launch_bounds__(128, 1) void k_mv_q8_wmma(
+    [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB,
+    [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS,
+    [[maybe_unused]] int *toks, INK_PACK_PARAM
+) {
+#else
 INK_KERNEL(k_mv_q8_wmma) {
+#endif
     (void)KV; (void)CS; (void)toks;
     const auto &batch = arg_view<MvQ8Args>(packed_args);
     const auto &args = batch.mv;

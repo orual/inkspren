@@ -245,6 +245,31 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                     float dw[8];
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
+#if defined(__GFX10__)
+                    I32x8 dots[NT]{};
+                    ink_wmma_s8_multi<NT>(
+                        a0,
+                        [&](uint32_t t, uint32_t pl) {
+                            const Q8Group &xt = staged[kg][t][column];
+                            return I32x2{int32_t(xt.q[pl * 2u]), int32_t(xt.q[pl * 2u + 1u])};
+                        },
+                        dots);
+                    ink_wmma_s8_multi<NT>(
+                        a1,
+                        [&](uint32_t t, uint32_t pl) {
+                            const Q8Group &xt = staged[kg][t][column];
+                            return I32x2{int32_t(xt.q[4u + pl * 2u]), int32_t(xt.q[4u + pl * 2u + 1u])};
+                        },
+                        dots);
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NT; ++t) {
+                        const float xd = staged[kg][t][column].d;
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            values[t][i] = fmaf(float(dots[t][i]) * dw[i], xd, values[t][i]);
+                        }
+                    }
+#else
                     #pragma unroll
                     for (uint32_t t = 0; t < NT; ++t) {
                         const Q8Group &xt = staged[kg][t][column];
@@ -256,6 +281,7 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                         }
                         __builtin_amdgcn_sched_barrier(0);
                     }
+#endif
                 } else {
                     const auto block = w + (k / 2) * bytes;
                     #pragma unroll 1
@@ -266,6 +292,25 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                         float dw[8];
                         #pragma unroll
                         for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
+#if defined(__GFX10__)
+                        I32x8 dots[NT]{};
+                        const uint32_t base_w = half * 4u;
+                        ink_wmma_s8_multi<NT>(
+                            a,
+                            [&](uint32_t t, uint32_t pl) {
+                                const Q8Group &xt = staged[kg][t][column];
+                                return I32x2{int32_t(xt.q[base_w + pl * 2u]), int32_t(xt.q[base_w + pl * 2u + 1u])};
+                            },
+                            dots);
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const float xd = staged[kg][t][column].d;
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                values[t][i] = fmaf(float(dots[t][i]) * dw[i], xd, values[t][i]);
+                            }
+                        }
+#else
                         #pragma unroll
                         for (uint32_t t = 0; t < NT; ++t) {
                             const Q8Group &xt = staged[kg][t][column];
@@ -276,6 +321,7 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                             }
                             __builtin_amdgcn_sched_barrier(0);
                         }
+#endif
                     }
                 }
             }

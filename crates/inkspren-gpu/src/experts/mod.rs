@@ -267,7 +267,8 @@ impl NativeExperts {
                 grouped_indirect: module.load_function(&format!("k_grouped_{name}_indirect"))?,
             })
         };
-        let matrix = if capacity >= MATRIX_MIN {
+        let has_wmma = crate::driver::has_wmma(ctx);
+        let matrix = if capacity >= MATRIX_MIN && has_wmma {
             let bounded = capacity == FAST_PREFILL_WIDTH;
             let suffix = if bounded { "_bounded" } else { "" };
             let projection = |family: &str, name: &str| -> Result<MatrixProjection> {

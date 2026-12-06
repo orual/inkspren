@@ -213,14 +213,46 @@ pub(crate) fn device_ordinal() -> crate::Result<usize> {
 
 const COMPILED_ROCM_ARCH: &str = env!("INK_ROCM_ARCH");
 
+/// Wave32 ROCm targets that have been directly validated (here or upstream).
+/// Any other compiled target in `SUPPORTED_ROCM_ARCHS` runs with a startup warning.
+const VALIDATED_ROCM_ARCHS: &[&str] = &[
+    "gfx1201", // RX 9070 / 9070 XT (RDNA 4, validated locally)
+    "gfx1151", // Strix Halo / Ryzen AI Max (RDNA 3.5, validated upstream)
+    "gfx1030", // RX 6800 / 6900 XT (RDNA 2, validated locally)
+];
+
+fn arch_base(device_arch: &str) -> Option<&str> {
+    device_arch.split(':').next().filter(|s| !s.is_empty())
+}
+
 fn arch_matches_compiled(device_arch: &str, compiled_list: &str) -> bool {
-    let Some(base) = device_arch.split(':').next().filter(|s| !s.is_empty()) else {
+    let Some(base) = arch_base(device_arch) else {
         return false;
     };
     compiled_list
         .split(',')
         .map(str::trim)
         .any(|target| !target.is_empty() && target == base)
+}
+
+fn is_validated_rocm_arch(device_arch: &str) -> bool {
+    arch_base(device_arch).is_some_and(|base| VALIDATED_ROCM_ARCHS.contains(&base))
+}
+
+/// Returns true when WMMA kernels should be dispatched. Enabled by default on all
+/// supported Wave32 RDNA targets (hardware WMMA on `gfx11*`/`gfx12*`, and the Wave32
+/// `v_dot4_i32_i8` / `v_dot2_f32_f16` WMMA fallback on `gfx10*`, which is ~3.6x faster
+/// than the non-WMMA vector prefill path). Override with `INK_FORCE_WMMA=0|1`.
+pub(crate) fn has_wmma(_ctx: &Context) -> bool {
+    if let Some(v) = std::env::var_os("INK_FORCE_WMMA") {
+        if v == "0" {
+            return false;
+        }
+        if v == "1" {
+            return true;
+        }
+    }
+    true
 }
 
 fn pci_sysfs_path(domain: i32, bus: i32, device: i32) -> PathBuf {
@@ -295,6 +327,14 @@ pub(crate) fn validate_device(ctx: &Arc<Context>) -> crate::Result<PathBuf> {
             required: concat!(env!("INK_ROCM_ARCH"), " wave32"),
         }
         .into());
+    }
+    if !is_validated_rocm_arch(&arch) {
+        let base = arch_base(&arch).unwrap_or(&arch);
+        eprintln!(
+            "[inkspren] WARNING: ROCm GPU target '{base}' is enabled but UNTESTED \
+             (validated targets: {}). Please verify outputs and report issues.",
+            VALIDATED_ROCM_ARCHS.join(", ")
+        );
     }
     Ok(pci_sysfs_path(
         props.pciDomainID,

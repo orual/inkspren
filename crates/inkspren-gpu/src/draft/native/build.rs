@@ -29,6 +29,7 @@ pub(super) fn compile(hipcc: &OsStr, out: &Path, targets: &[String], rocm_lib: O
             .args(&offload_args)
             .args([
                 "-mno-wavefrontsize64",
+                "--no-offload-compress",
                 "-std=c++17",
                 "-O3",
                 "-fPIC",

@@ -168,10 +168,20 @@ fn cuda_gencode_args(nvcc: &OsString) -> Vec<String> {
     args
 }
 
-const SUPPORTED_ROCM_ARCHS: &[&str] = &["gfx1200", "gfx1201", "gfx1151"];
+const SUPPORTED_ROCM_ARCHS: &[&str] = &[
+    // RDNA 4 (Wave32 + native GFX12 WMMA)
+    "gfx1201", "gfx1200",
+    // RDNA 3 / 3.5 (Wave32 + native GFX11 WMMA)
+    "gfx1151", "gfx1150", "gfx1103", "gfx1102", "gfx1101", "gfx1100",
+    // RDNA 2 (Wave32 + hardware sdot4 + Wave32 WMMA fallback)
+    "gfx1030", "gfx1031", "gfx1032", "gfx1034", "gfx1035", "gfx1036",
+];
 
 fn rocm_archs() -> Vec<String> {
     let raw = env::var("INK_ROCM_ARCH").unwrap_or_else(|_| "gfx1201".to_owned());
+    if raw.trim().eq_ignore_ascii_case("all") {
+        return SUPPORTED_ROCM_ARCHS.iter().map(|s| (*s).to_owned()).collect();
+    }
     let mut targets = Vec::new();
     for entry in raw.split(',') {
         let arch = entry.trim();

@@ -136,6 +136,9 @@ pub enum Scheduling {
 #[derive(Clone, Debug, Default)]
 pub struct MultistreamRun {
     pub tick_script: Option<PathBuf>,
+    pub dump_features: Option<PathBuf>,
+    pub dump_lora_cut: Option<PathBuf>,
+    pub dump_daemon: bool,
     pub base: bool,
     pub layout: Option<PathBuf>,
     pub scheduling: Option<Scheduling>,
