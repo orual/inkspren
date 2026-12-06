@@ -71,6 +71,8 @@ class ThermalGuard:
         resume_edge: float = 74.0,
         abort_edge: float = 90.0,
         check_interval_steps: int = 8,
+        min_cooldown_s: float = 0.0,
+        log_every: int = 1,
     ) -> None:
         self.hwmon = find_hwmon_dir(card)
         self.pause_junction = pause_junction
@@ -80,6 +82,8 @@ class ThermalGuard:
         self.resume_edge = resume_edge
         self.abort_edge = abort_edge
         self.check_interval_steps = max(1, check_interval_steps)
+        self.min_cooldown_s = max(0.0, min_cooldown_s)
+        self.log_every = max(1, log_every)
         self._step = 0
         self.cooldown_events = 0
         self.max_junction_seen = 0.0
@@ -116,11 +120,14 @@ class ThermalGuard:
             self.cooldown_events += 1
             if sync_fn is not None:
                 sync_fn()
-            print(
-                f"[thermal] PAUSING for cooldown ({format_temps(t)}) -> waiting for "
-                f"junction<={self.resume_junction:.0f}C & edge<={self.resume_edge:.0f}C",
-                flush=True,
-            )
+            should_log = (self.cooldown_events == 1) or (self.cooldown_events % self.log_every == 0)
+            if should_log:
+                print(
+                    f"[thermal] PAUSING #{self.cooldown_events} for cooldown ({format_temps(t)}) -> waiting for "
+                    f"junction<={self.resume_junction:.0f}C & edge<={self.resume_edge:.0f}C",
+                    flush=True,
+                )
+            t_pause = time.monotonic()
             while True:
                 time.sleep(2.0)
                 t = self.temps()
@@ -128,7 +135,12 @@ class ThermalGuard:
                 edge = t.get("edge", 0.0)
                 if junc >= self.abort_junction or edge >= self.abort_edge:
                     raise ThermalAbortError(f"GPU thermal abort during cooldown ({format_temps(t)})")
-                if junc <= self.resume_junction and edge <= self.resume_edge:
-                    print(f"[thermal] RESUMING ({format_temps(t)})", flush=True)
+                if (
+                    junc <= self.resume_junction
+                    and edge <= self.resume_edge
+                    and (time.monotonic() - t_pause) >= self.min_cooldown_s
+                ):
+                    if should_log:
+                        print(f"[thermal] RESUMING #{self.cooldown_events} ({format_temps(t)})", flush=True)
                     break
         return t

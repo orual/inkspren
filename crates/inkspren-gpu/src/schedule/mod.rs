@@ -48,7 +48,7 @@ mod controller;
 mod loopcd;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
-pub(crate) use multistream::Layer23CutRow;
+pub(crate) use multistream::{Layer23CutRow, MsTickMode, StateCutRow};
 mod packed_dense;
 mod tail;
 #[cfg(all(feature = "rocm", feature = "iq3"))]

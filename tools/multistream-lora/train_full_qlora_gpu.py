@@ -810,36 +810,73 @@ def forward_full_model(
     rows: EpisodeRows,
     *,
     use_checkpoint: bool = True,
+    ckpt_dtype: torch.dtype | None = torch.bfloat16,
+    thermal: ThermalGuard | None = None,
+    thermal_check_slots: int = 2,
 ) -> torch.Tensor:
-    """Exact 48-slot Inkling 2 Mini forward pass returning final RMS-normed hidden states `[N, 2304]`."""
+    """Exact 48-slot Inkling 2 Mini forward pass returning final RMS-normed hidden states `[N, 2304]`.
+
+    When `ckpt_dtype` is set (default `torch.bfloat16`), inter-slot boundary tensors (`cur`, `bank`,
+    `message`) are stored in `ckpt_dtype` while every layer slot executes internally in FP32. This
+    halves checkpoint boundary VRAM across all 48 slots with negligible precision loss.
+    """
     # Layer-0 embedding matching k_ms_embed: rms(token_embd, token_embd_norm) + channel_embedding
     with torch.no_grad():
         raw_emb = store.embed_tokens(rows.tokens)
         normed_emb = rms(raw_emb, store("token_embd_norm.weight"))
     cur = normed_emb + adapters.channel_embedding[rows.channels]
+    if ckpt_dtype is not None:
+        cur = cur.to(ckpt_dtype)
 
     grad_active = cur.requires_grad
     bank: list[torch.Tensor] = []
+    slot_counter = 0
+
+    def _maybe_cool() -> None:
+        nonlocal slot_counter
+        slot_counter += 1
+        if thermal is not None and thermal_check_slots > 0 and (slot_counter % thermal_check_slots == 0):
+            thermal.check(sync_fn=lambda: torch.cuda.synchronize(store.device), force=True)
+
+    def _run_slot_cast(
+        layer: int,
+        pass_idx: int,
+        c: torch.Tensor,
+        b: tuple[torch.Tensor, ...],
+        m0: torch.Tensor | None,
+        m1: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if ckpt_dtype is not None:
+            c = c.float()
+            b = tuple(t.float() for t in b)
+            if m0 is not None:
+                m0 = m0.float()
+            if m1 is not None:
+                m1 = m1.float()
+        out = _run_layer_slot(store, adapters, rows, layer, pass_idx, c, b, m0, m1)
+        return out.to(ckpt_dtype) if ckpt_dtype is not None else out
 
     def _dispatch(layer: int, pass_idx: int, cur_in: torch.Tensor, bank_in: list[torch.Tensor], msg: tuple[torch.Tensor, torch.Tensor] | None) -> torch.Tensor:
         nonlocal grad_active
+        _maybe_cool()
         if adapters.has_lora_on_layer(layer):
             grad_active = True
         if not grad_active:
             with torch.no_grad():
                 m0, m1 = msg if msg is not None else (None, None)
-                return _run_layer_slot(store, adapters, rows, layer, pass_idx, cur_in, tuple(bank_in), m0, m1)
+                return _run_slot_cast(layer, pass_idx, cur_in, tuple(bank_in), m0, m1)
 
         if use_checkpoint and torch.is_grad_enabled():
             n_bank = len(bank_in)
             has_msg = msg is not None
 
             def _fn(*tensors: torch.Tensor) -> torch.Tensor:
+                _maybe_cool()
                 c = tensors[0]
                 b = tensors[1 : 1 + n_bank]
                 m0 = tensors[1 + n_bank] if has_msg else None
                 m1 = tensors[2 + n_bank] if has_msg else None
-                return _run_layer_slot(store, adapters, rows, layer, pass_idx, c, b, m0, m1)
+                return _run_slot_cast(layer, pass_idx, c, b, m0, m1)
 
             args = [cur_in, *bank_in]
             if msg is not None:
@@ -847,7 +884,7 @@ def forward_full_model(
             return grad_checkpoint(_fn, *args, use_reentrant=False)
 
         m0, m1 = msg if msg is not None else (None, None)
-        return _run_layer_slot(store, adapters, rows, layer, pass_idx, cur_in, tuple(bank_in), m0, m1)
+        return _run_slot_cast(layer, pass_idx, cur_in, tuple(bank_in), m0, m1)
 
     # Prelude: L0..5 (pass 0)
     for layer in range(0, LOOP_START):
@@ -879,8 +916,12 @@ def forward_full_model(
 
     # LoopCD hidden extrapolation before L18
     assert loopcd_ref is not None
-    bank[-1] = bank[-1] + LOOPCD_ALPHA * (bank[-1] - loopcd_ref[0])
-    cur = cur + LOOPCD_ALPHA * (cur - loopcd_ref[1])
+    if ckpt_dtype is not None:
+        bank[-1] = (bank[-1].float() + LOOPCD_ALPHA * (bank[-1].float() - loopcd_ref[0].float())).to(ckpt_dtype)
+        cur = (cur.float() + LOOPCD_ALPHA * (cur.float() - loopcd_ref[1].float())).to(ckpt_dtype)
+    else:
+        bank[-1] = bank[-1] + LOOPCD_ALPHA * (bank[-1] - loopcd_ref[0])
+        cur = cur + LOOPCD_ALPHA * (cur - loopcd_ref[1])
 
     # Coda: L18..23 (pass 0)
     for layer in range(LOOP_END, N_PHYS):
@@ -889,8 +930,9 @@ def forward_full_model(
             bank.append(cur)
         cur = next_cur
 
-    # Final depth mix + output_norm
-    (final_u,) = depth((*bank, cur), store("output_res_query.weight"))
+    # Final depth mix + output_norm (always FP32)
+    final_inputs = tuple(t.float() for t in (*bank, cur)) if ckpt_dtype is not None else (*bank, cur)
+    (final_u,) = depth(final_inputs, store("output_res_query.weight"))
     return rms(final_u, store("output_norm.weight"))
 
 
@@ -1159,6 +1201,15 @@ def iter_episodes(jsonl_path: Path, max_episodes: int | None = None):
                 break
 
 
+def parse_ckpt_dtype(spec: str) -> torch.dtype | None:
+    s = spec.strip().lower()
+    if s in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if s in ("fp32", "float32", "none"):
+        return None
+    raise ValueError(f"unsupported --ckpt-dtype {spec!r} (expected bf16 or fp32)")
+
+
 @torch.no_grad()
 def evaluate_jsonl(
     eval_jsonl: Path,
@@ -1174,6 +1225,7 @@ def evaluate_jsonl(
     sparse_ids: frozenset[int],
     batch_size: int,
     silence_weight: float,
+    thermal: ThermalGuard | None = None,
 ) -> dict[str, float]:
     adapters.eval()
     readout.eval()
@@ -1193,7 +1245,7 @@ def evaluate_jsonl(
         if rows is None:
             continue
         rows = rows.to(device)
-        hidden = forward_full_model(store, adapters, rows, use_checkpoint=False)
+        hidden = forward_full_model(store, adapters, rows, use_checkpoint=False, ckpt_dtype=None, thermal=thermal)
         h_sup = hidden[rows.supervised]
         m = chunked_readout_loss_and_backward(
             h_sup,
@@ -1240,6 +1292,11 @@ def main() -> None:
     ap.add_argument("--device", default="cuda:1")
     ap.add_argument("--cache-gib", type=float, default=5.0)
     ap.add_argument("--vram-fraction", type=float, default=0.78, help="Hard per-process VRAM fraction cap (keeps display compositor safe)")
+    ap.add_argument("--ckpt-dtype", type=str, default="bf16", choices=("bf16", "fp32"), help="Inter-slot checkpoint boundary dtype (bf16 halves checkpoint VRAM)")
+    ap.add_argument("--thermal-pause-junction", type=float, default=86.0)
+    ap.add_argument("--thermal-resume-junction", type=float, default=70.0)
+    ap.add_argument("--thermal-abort-junction", type=float, default=98.0)
+    ap.add_argument("--thermal-check-slots", type=int, default=2, help="Check GPU thermals every N layer slots on cuda:0")
     ap.add_argument("--max-ticks", type=int, default=1024)
     ap.add_argument("--max-episodes", type=int, default=None)
     ap.add_argument("--eval-max-episodes", type=int, default=16)
@@ -1277,11 +1334,22 @@ def main() -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
     dev_idx = device.index if device.index is not None else 0
-    thermal = ThermalGuard(card="card1") if dev_idx == 0 else None
+    thermal = (
+        ThermalGuard(
+            card="card1",
+            pause_junction=args.thermal_pause_junction,
+            resume_junction=args.thermal_resume_junction,
+            abort_junction=args.thermal_abort_junction,
+            check_interval_steps=1,
+        )
+        if dev_idx == 0
+        else None
+    )
+    ckpt_dtype = parse_ckpt_dtype(args.ckpt_dtype)
     props = torch.cuda.get_device_properties(device)
     print(
         f"[init] device={device} ({props.name}, {getattr(props, 'gcnArchName', 'unknown')}, "
-        f"{props.total_memory / 1024**3:.1f} GiB)"
+        f"{props.total_memory / 1024**3:.1f} GiB) ckpt_dtype={args.ckpt_dtype}"
         + (f" | thermal={thermal.status_str()}" if thermal else " | thermal=skipped(cuda:1)"),
         flush=True,
     )
@@ -1358,11 +1426,19 @@ def main() -> None:
                     continue
 
                 if thermal is not None:
-                    thermal.check(sync_fn=lambda: torch.cuda.synchronize(device))
+                    thermal.check(sync_fn=lambda: torch.cuda.synchronize(device), force=True)
 
                 t_step = time.monotonic()
                 rows = rows.to(device)
-                hidden = forward_full_model(store, adapters, rows, use_checkpoint=True)
+                hidden = forward_full_model(
+                    store,
+                    adapters,
+                    rows,
+                    use_checkpoint=True,
+                    ckpt_dtype=ckpt_dtype,
+                    thermal=thermal,
+                    thermal_check_slots=args.thermal_check_slots,
+                )
                 h_sup = hidden[rows.supervised]
                 stats = chunked_readout_loss_and_backward(
                     h_sup,

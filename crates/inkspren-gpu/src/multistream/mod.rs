@@ -418,6 +418,69 @@ impl Multistream {
         Ok((receipt, cuts))
     }
 
+    /// Teacher-forced single tick tapping intermediate backbone state (`CodaCut` or `Loop2Cut`).
+    #[cfg(feature = "rocm")]
+    pub(super) fn step_teacher_state_cut(
+        &mut self,
+        inputs: &[Option<u32>],
+        teacher: &[u32],
+        mode: crate::schedule::MsTickMode,
+    ) -> Result<(TickReceipt, Vec<crate::schedule::StateCutRow>)> {
+        if inputs.len() != self.layout().inputs().len()
+            || teacher.len() != self.layout().outputs().len()
+        {
+            return Err(MultistreamGpuError::TickAxisMismatch.into());
+        }
+        if self.broken {
+            return Err(MultistreamGpuError::ResetRequiredAfterFailure.into());
+        }
+        if inputs
+            .iter()
+            .flatten()
+            .chain(teacher.iter())
+            .any(|&token| token as usize >= self.model.n_vocab)
+        {
+            return Err(MultistreamGpuError::InputTokenOutOfVocab.into());
+        }
+        let plan = self
+            .clock
+            .plan(inputs)
+            .map_err(inkspren_core::CoreError::from)?;
+        let tick_i32 =
+            i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
+        self.cache
+            .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
+        if plan.key_count != plan.past_keys {
+            self.device.reserve_tokens(plan.key_count, self.cap)?;
+            let ticks = [tick_i32; inkspren_core::multistream::tick::MAX_CHANNELS];
+            self.device.stream.memcpy_htod(
+                &ticks[..plan.key_count - plan.past_keys],
+                &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
+            )?;
+        }
+        self.broken = true;
+        let mut step = Step::new(
+            &self.model,
+            &mut self.device,
+            &self.cache,
+            self.arena,
+            self.prefill,
+        );
+        let strict =
+            (self.scheduling == Scheduling::Strict).then_some(self.clock.layout().channels().len());
+        let cuts = step.multistream_tick_state_cut(&plan, mode, strict)?;
+        self.broken = false;
+        let emitted = teacher.to_vec();
+        self.clock.commit(&plan, &emitted);
+        let receipt = TickReceipt {
+            tick: plan.tick,
+            n_kv: plan.key_count,
+            rows: plan.rows,
+            emitted,
+        };
+        Ok((receipt, cuts))
+    }
+
     /// Multi-tick teacher-forced chunk step for Stage 1 (`--dump-features`).
     /// Plans and commits all ticks in the chunk, runs one B256 WMMA chunk forward,
     /// and returns per-tick `(TickReceipt, Vec<Vec<f32>>)` outputs.
@@ -436,6 +499,95 @@ impl Multistream {
         chunk: &[(Vec<Option<u32>>, Vec<u32>)],
     ) -> Result<Vec<(TickReceipt, Vec<crate::schedule::Layer23CutRow>)>> {
         self.step_chunk_inner(chunk, true).map(|(_, c)| c)
+    }
+
+    /// Multi-tick teacher-forced chunk step tapping intermediate backbone state
+    /// (`CodaCut` before L18 or `Loop2Cut` before Pass 2 L6).
+    #[cfg(feature = "rocm")]
+    pub(super) fn step_chunk_state_cut(
+        &mut self,
+        chunk: &[(Vec<Option<u32>>, Vec<u32>)],
+        mode: crate::schedule::MsTickMode,
+    ) -> Result<Vec<(TickReceipt, Vec<crate::schedule::StateCutRow>)>> {
+        if chunk.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.broken {
+            return Err(MultistreamGpuError::ResetRequiredAfterFailure.into());
+        }
+        let n_in = self.layout().inputs().len();
+        let n_out = self.layout().outputs().len();
+        let mut plans = Vec::with_capacity(chunk.len());
+        let mut tick_stamps: Vec<(usize, usize, i32)> = Vec::new();
+        for (inputs, teacher) in chunk {
+            if inputs.len() != n_in || teacher.len() != n_out {
+                return Err(MultistreamGpuError::TickAxisMismatch.into());
+            }
+            if inputs
+                .iter()
+                .flatten()
+                .chain(teacher.iter())
+                .any(|&token| token as usize >= self.model.n_vocab)
+            {
+                return Err(MultistreamGpuError::InputTokenOutOfVocab.into());
+            }
+            let plan = self
+                .clock
+                .plan(inputs)
+                .map_err(inkspren_core::CoreError::from)?;
+            let tick_i32 =
+                i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
+            if plan.key_count != plan.past_keys {
+                tick_stamps.push((plan.past_keys, plan.key_count, tick_i32));
+            }
+            self.clock.commit(&plan, teacher);
+            plans.push(plan);
+        }
+        let max_key_count = plans.last().unwrap().key_count;
+        self.cache
+            .reserve_multistream(max_key_count, self.cap, &mut self.device)?;
+        if let Some(&(first_k, _, _)) = tick_stamps.first() {
+            let last_k = tick_stamps.last().unwrap().1;
+            self.device.reserve_tokens(last_k, self.cap)?;
+            let mut host_ticks = vec![0i32; last_k - first_k];
+            for &(s, e, tv) in &tick_stamps {
+                for slot in s..e {
+                    host_ticks[slot - first_k] = tv;
+                }
+            }
+            self.device.stream.memcpy_htod(
+                &host_ticks,
+                &mut self.device.toks.slice_mut(first_k..last_k),
+            )?;
+        }
+        let flat_rows: Vec<Row> = plans.iter().flat_map(|p| p.rows.iter().copied()).collect();
+        self.broken = true;
+        let strict =
+            (self.scheduling == Scheduling::Strict).then_some(self.clock.layout().channels().len());
+        let mut step = Step::new(
+            &self.model,
+            &mut self.device,
+            &self.cache,
+            self.arena,
+            self.prefill,
+        );
+        let cuts_per_tick = step.multistream_chunk_state_cut(&plans, &flat_rows, mode, strict)?;
+        self.broken = false;
+        let mut out = Vec::with_capacity(plans.len());
+        for ((plan, (_, teacher)), cuts) in
+            plans.into_iter().zip(chunk.iter()).zip(cuts_per_tick)
+        {
+            out.push((
+                TickReceipt {
+                    tick: plan.tick,
+                    n_kv: plan.key_count,
+                    rows: plan.rows,
+                    emitted: teacher.clone(),
+                },
+                cuts,
+            ));
+        }
+        Ok(out)
     }
 
     #[cfg(feature = "rocm")]

@@ -41,6 +41,14 @@ pub(crate) struct MultistreamArgs {
     #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) dump_lora_cut: Option<PathBuf>,
+    /// Teacher-forced Coda-entry (post-LoopCD, pre-L18) BF16 state cut dump path (`.msck`) (Linux).
+    #[cfg(target_os = "linux")]
+    #[facet(args::named, default)]
+    pub(crate) dump_coda_cut: Option<PathBuf>,
+    /// Teacher-forced Loop-Pass-2-entry (pre-L6 pass 2) BF16 state cut dump path (`.msck`) (Linux).
+    #[cfg(target_os = "linux")]
+    #[facet(args::named, default)]
+    pub(crate) dump_loop2_cut: Option<PathBuf>,
     /// Keep model permanently resident and accept JSONL dump/swap_adapter commands on stdin (Linux).
     #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
@@ -86,6 +94,8 @@ impl From<MultistreamArgs> for inkspren_core::MultistreamRun {
             tick_script: args.tick_script,
             dump_features: args.dump_features,
             dump_lora_cut: args.dump_lora_cut,
+            dump_coda_cut: args.dump_coda_cut,
+            dump_loop2_cut: args.dump_loop2_cut,
             dump_daemon: args.dump_daemon,
             base: args.base,
             layout: args.layout,

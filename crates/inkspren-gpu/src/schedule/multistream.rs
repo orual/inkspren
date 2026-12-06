@@ -139,12 +139,21 @@ pub(crate) struct Layer23CutRow {
     pub bank: Vec<Vec<f32>>,
 }
 
+/// Intermediate backbone state captured at a clean traversal boundary (`CodaCut` before L18
+/// after LoopCD: 4 vecs `[emb, prelude, mid_L12_extrap, end_L17_extrap]`; or `Loop2Cut` before
+/// Loop Pass 2 L6: 6 vecs `[emb, prelude_cur, msg0, msg1, loopcd_ref0, loopcd_ref1]`).
+pub(crate) struct StateCutRow {
+    pub vecs: Vec<Vec<f32>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MsTickMode {
     None,
     Logits,
     PreHeadHidden,
     Layer23Cut,
+    CodaCut,
+    Loop2Cut,
 }
 
 impl<'a> Step<'a> {
@@ -183,6 +192,16 @@ impl<'a> Step<'a> {
             .1)
     }
 
+    pub(crate) fn multistream_tick_state_cut(
+        &mut self,
+        plan: &'a TickPlan,
+        mode: MsTickMode,
+        strict_width: Option<usize>,
+    ) -> Result<Vec<StateCutRow>> {
+        debug_assert!(matches!(mode, MsTickMode::CodaCut | MsTickMode::Loop2Cut));
+        Ok(self.multistream_tick_mode(plan, mode, strict_width)?.2)
+    }
+
     pub(crate) fn multistream_chunk_hidden(
         &mut self,
         plans: &[TickPlan],
@@ -205,20 +224,76 @@ impl<'a> Step<'a> {
             .1)
     }
 
+    pub(crate) fn multistream_chunk_state_cut(
+        &mut self,
+        plans: &[TickPlan],
+        flat_rows: &'a [inkspren_core::multistream::tick::Row],
+        mode: MsTickMode,
+        strict_width: Option<usize>,
+    ) -> Result<Vec<Vec<StateCutRow>>> {
+        debug_assert!(matches!(mode, MsTickMode::CodaCut | MsTickMode::Loop2Cut));
+        Ok(self
+            .multistream_chunk_mode(plans, flat_rows, mode, strict_width)?
+            .2)
+    }
+
+    fn capture_state_cut_rows(
+        &self,
+        total_rows: usize,
+        blocks: &[usize],
+        cur: usize,
+        msg: Option<(usize, usize)>,
+        is_loop2: bool,
+    ) -> Result<Vec<StateCutRow>> {
+        let (arenas, stride) = self.act_rows(total_rows);
+        let stride = stride as usize;
+        let flat = self.device.ms_read_act(arenas.start, total_rows * stride)?;
+        let mut out = Vec::with_capacity(total_rows);
+        for g_idx in 0..total_rows {
+            let row_slot = total_rows - 1 - g_idx;
+            let rbase = row_slot * stride;
+            let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(if is_loop2 { 6 } else { 4 });
+            for &b in blocks.iter() {
+                let off = Arena::vec(b) as usize;
+                vecs.push(flat[rbase + off..rbase + off + E].to_vec());
+            }
+            let cur_off = Arena::vec(cur) as usize;
+            vecs.push(flat[rbase + cur_off..rbase + cur_off + E].to_vec());
+            if is_loop2 {
+                let (m0, m1) = msg.expect("Loop2Cut requires pass-1 message");
+                let m0_off = Arena::vec(m0) as usize;
+                let m1_off = Arena::vec(m1) as usize;
+                vecs.push(flat[rbase + m0_off..rbase + m0_off + E].to_vec());
+                vecs.push(flat[rbase + m1_off..rbase + m1_off + E].to_vec());
+                if let Some(ref_off) = self.ar.loopcd_reference {
+                    let ro = ref_off as usize;
+                    vecs.push(flat[rbase + ro..rbase + ro + E].to_vec());
+                    vecs.push(flat[rbase + ro + E..rbase + ro + 2 * E].to_vec());
+                } else {
+                    vecs.push(vec![0.0f32; E]);
+                    vecs.push(vec![0.0f32; E]);
+                }
+            }
+            out.push(StateCutRow { vecs });
+        }
+        Ok(out)
+    }
+
     /// Multi-tick teacher-forced chunk prefill: runs all position-independent dense + MoE
     /// projections across `N = flat_rows.len()` rows (up to `B256` WMMA width!) in a single
     /// batch while stepping `MsAttn`, `AttnPostChunk`, and `MoePostBatch` in exact chronological
     /// tick order so KV masks and per-channel conv1d states remain bit-for-bit causal.
+    #[allow(clippy::type_complexity)]
     fn multistream_chunk_mode(
         &mut self,
         plans: &[TickPlan],
         flat_rows: &'a [inkspren_core::multistream::tick::Row],
         mode: MsTickMode,
         strict_width: Option<usize>,
-    ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<Layer23CutRow>>)> {
+    ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<Layer23CutRow>>, Vec<Vec<StateCutRow>>)> {
         let total_rows = flat_rows.len();
         if total_rows == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         self.ms_rows = Some(flat_rows);
         self.ms_strict_width = strict_width;
@@ -258,11 +333,43 @@ impl<'a> Step<'a> {
         }
 
         let mut l23_cuts_per_tick: Vec<Vec<Layer23CutRow>> = Vec::new();
+        let mut state_cuts_per_tick: Vec<Vec<StateCutRow>> = Vec::new();
+        let loop2_first_slot = N_PHYS + (LOOP_END - LOOP_START);
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.ms_visit = Some(visit);
+                if mode == MsTickMode::Loop2Cut {
+                    if visit.slot == loop2_first_slot {
+                        let captured = self.capture_state_cut_rows(total_rows, blocks, cur, msg, true)?;
+                        let mut it = captured.into_iter();
+                        for plan in plans {
+                            state_cuts_per_tick.push(it.by_ref().take(plan.rows.len()).collect());
+                        }
+                    }
+                    if visit.slot >= loop2_first_slot || visit.layer >= LOOP_END {
+                        if visit.layer % BLOCK == 0 {
+                            blocks.push(cur);
+                        }
+                        return Ok(cur);
+                    }
+                }
                 self.loopcd_before(visit, total_rows, 0, blocks, cur)?;
+                if mode == MsTickMode::CodaCut {
+                    if visit.layer == LOOP_END {
+                        let captured = self.capture_state_cut_rows(total_rows, blocks, cur, None, false)?;
+                        let mut it = captured.into_iter();
+                        for plan in plans {
+                            state_cuts_per_tick.push(it.by_ref().take(plan.rows.len()).collect());
+                        }
+                    }
+                    if visit.layer >= LOOP_END {
+                        if visit.layer % BLOCK == 0 {
+                            blocks.push(cur);
+                        }
+                        return Ok(cur);
+                    }
+                }
                 self.bind_attention(visit.layer)?;
                 let xin = self.attention_prep(cur, blocks, msg, total_rows)?;
                 self.attention_projections(total_rows, total_rows, visit, xin)?;
@@ -543,15 +650,16 @@ impl<'a> Step<'a> {
             }
         }
         self.device.check_experts()?;
-        Ok((hiddens_per_tick, l23_cuts_per_tick))
+        Ok((hiddens_per_tick, l23_cuts_per_tick, state_cuts_per_tick))
     }
 
+    #[allow(clippy::type_complexity)]
     fn multistream_tick_mode(
         &mut self,
         plan: &'a TickPlan,
         mode: MsTickMode,
         strict_width: Option<usize>,
-    ) -> Result<(Vec<Vec<f32>>, Vec<Layer23CutRow>)> {
+    ) -> Result<(Vec<Vec<f32>>, Vec<Layer23CutRow>, Vec<StateCutRow>)> {
         let count = plan.rows.len();
         self.ms_rows = Some(&plan.rows);
         self.ms_strict_width = strict_width;
@@ -590,11 +698,35 @@ impl<'a> Step<'a> {
             self.embed_batch(count)?;
         }
         let mut l23_cuts: Vec<Layer23CutRow> = Vec::new();
+        let mut state_cuts: Vec<StateCutRow> = Vec::new();
+        let loop2_first_slot = N_PHYS + (LOOP_END - LOOP_START);
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.ms_visit = Some(visit);
+                if mode == MsTickMode::Loop2Cut {
+                    if visit.slot == loop2_first_slot {
+                        state_cuts = self.capture_state_cut_rows(count, blocks, cur, msg, true)?;
+                    }
+                    if visit.slot >= loop2_first_slot || visit.layer >= LOOP_END {
+                        if visit.layer % BLOCK == 0 {
+                            blocks.push(cur);
+                        }
+                        return Ok(cur);
+                    }
+                }
                 self.loopcd_before(visit, count, 0, blocks, cur)?;
+                if mode == MsTickMode::CodaCut {
+                    if visit.layer == LOOP_END {
+                        state_cuts = self.capture_state_cut_rows(count, blocks, cur, None, false)?;
+                    }
+                    if visit.layer >= LOOP_END {
+                        if visit.layer % BLOCK == 0 {
+                            blocks.push(cur);
+                        }
+                        return Ok(cur);
+                    }
+                }
                 self.bind_attention(visit.layer)?;
                 let xin = self.attention_prep(cur, blocks, msg, count)?;
                 self.attention_projections(count, count, visit, xin)?;
@@ -733,7 +865,7 @@ impl<'a> Step<'a> {
             })?;
         let mut logits = Vec::with_capacity(plan.output_rows().len());
         match mode {
-            MsTickMode::None | MsTickMode::Layer23Cut => {}
+            MsTickMode::None | MsTickMode::Layer23Cut | MsTickMode::CodaCut | MsTickMode::Loop2Cut => {}
             MsTickMode::Logits => {
                 blocks.push(cur);
                 for (slot, output) in plan.output_rows().iter().enumerate() {
@@ -779,14 +911,17 @@ impl<'a> Step<'a> {
                 }
             }
         }
-        let already_synced = matches!(mode, MsTickMode::Layer23Cut | MsTickMode::PreHeadHidden);
+        let already_synced = matches!(
+            mode,
+            MsTickMode::Layer23Cut | MsTickMode::CodaCut | MsTickMode::Loop2Cut | MsTickMode::PreHeadHidden
+        );
         if mode == MsTickMode::Logits || plan.tick % 32 == 0 {
             self.device.check_experts()?;
         }
         if !already_synced {
             self.device.stream.synchronize()?;
         }
-        Ok((logits, l23_cuts))
+        Ok((logits, l23_cuts, state_cuts))
     }
 
     #[allow(clippy::too_many_arguments)]

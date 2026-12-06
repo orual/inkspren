@@ -138,6 +138,8 @@ pub struct MultistreamRun {
     pub tick_script: Option<PathBuf>,
     pub dump_features: Option<PathBuf>,
     pub dump_lora_cut: Option<PathBuf>,
+    pub dump_coda_cut: Option<PathBuf>,
+    pub dump_loop2_cut: Option<PathBuf>,
     pub dump_daemon: bool,
     pub base: bool,
     pub layout: Option<PathBuf>,
